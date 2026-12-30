@@ -54,8 +54,8 @@ T &= (I+Z)^{-1}(I-Z).
 [稠密求解器](kisdf_rccd/direct.py)通过 Sylvester 方程 $`W^{1/2}L+LD=W-D^2`$ 直接求取小差量 $`L=W^{1/2}-D`$，以抑制数值相消。交换矩阵仅在最终能量收缩时进入计算。将下列单动量块能量对完整动量转移网格取平均，即得总关联能与 SOSEX 校正：
 
 ```math
-E_{d,q}=\tfrac12\operatorname{Re}\operatorname{Tr}(B^\dagger T),
-\qquad E_{x,q}=-\tfrac12\operatorname{Re}\operatorname{Tr}(K^\dagger T).
+E_{d,q}=\tfrac12\mathrm{Re}\,\mathrm{Tr}(B^\dagger T),
+\qquad E_{x,q}=-\tfrac12\mathrm{Re}\,\mathrm{Tr}(K^\dagger T).
 ```
 
 ### 确定性多 k 点 ISDF 选点
@@ -68,7 +68,7 @@ A_{r,ikak'}=o_{ki}(r)^*v_{k'a}(r)\sqrt{w_{ikak'}},
 (\epsilon_{k'a}-\epsilon_{ki})^{-1}.
 ```
 
-主元 Cholesky 每次选取 $`\operatorname{Re}(AA^\dagger)`$ 中剩余对角元最大的格点，并按需仅生成当前列。逆能隙加权模式通过薄 SVD 分解轨道对权重矩阵。选定一组原胞插值点后，对每个动量转移 $`q`$ 独立做无权最小二乘拟合与 FFT 库仑投影，得到插值点上的有效核 $`V_q`$。记采样后的跃迁密度为 $`\rho_q`$，则直接块自动分解为 $`B=(2/N_k)\rho_q^\dagger V_q\rho_q=UU^\dagger`$。
+主元 Cholesky 每次选取 $`\mathrm{Re}(AA^\dagger)`$ 中剩余对角元最大的格点，并按需仅生成当前列。逆能隙加权模式通过薄 SVD 分解轨道对权重矩阵。选定一组原胞插值点后，对每个动量转移 $`q`$ 独立做无权最小二乘拟合与 FFT 库仑投影，得到插值点上的有效核 $`V_q`$。记采样后的跃迁密度为 $`\rho_q`$，则直接块自动分解为 $`B=(2/N_k)\rho_q^\dagger V_q\rho_q=UU^\dagger`$。
 
 ![随插值点数增加，硅 dRPA 与 SOSEX 的相邻档位能量变化](benchmarks/convergence.png)
 
@@ -81,7 +81,7 @@ A_{r,ikak'}=o_{ki}(r)^*v_{k'a}(r)\sqrt{w_{ikak'}},
 ```math
 \begin{aligned}
 E_{d,q} &= \frac{1}{2\pi}\int_0^\infty
-  [\log\det(I+\Pi_\omega)-\operatorname{Tr}\Pi_\omega]\,d\omega,\\
+  [\log\det(I+\Pi_\omega)-\mathrm{Tr}\,\Pi_\omega]\,d\omega,\\
 H &= Z-I = \frac{4}{\pi}\int_0^\infty
   \omega^2 R_\omega (I+\Pi_\omega)^{-1} R_\omega^\dagger\,d\omega.
 \end{aligned}
@@ -98,7 +98,7 @@ T\approx -Y(2Q^\dagger Y+Y^\dagger Y)^+Y^\dagger=-FF^\dagger.
 
 ### 单次 FFT 周期 SOSEX 与谱截断
 
-对小矩阵 $`F^\dagger F=Q_f\operatorname{diag}(\sigma_j^2)Q_f^\dagger`$ 做对角化，保留 $`FQ_f`$ 中满足 $`\sigma_j\ge\tau\sigma_1`$ 的列，截断部分对应的振幅 Frobenius 范数为 $`(\sum_{\rm discarded}\sigma_j^4)^{1/2}`$。对每个保留列 $`f`$ 定义：
+对小矩阵 $`F^\dagger F=Q_f\mathrm{diag}(\sigma_j^2)Q_f^\dagger`$ 做对角化，保留 $`FQ_f`$ 中满足 $`\sigma_j\ge\tau\sigma_1`$ 的列，截断部分对应的振幅 Frobenius 范数为 $`(\sum_{\rm discarded}\sigma_j^4)^{1/2}`$。对每个保留列 $`f`$ 定义：
 
 ```math
 C_k(r,s)=\sum_{ia}o_{ki}(r)^* f_{kia} v_{k+q,a}(s).
@@ -107,7 +107,7 @@ C_k(r,s)=\sum_{ia}o_{ki}(r)^* f_{kia} v_{k+q,a}(s).
 在 $`n^3`$ 网格上对动量执行不归一化正向 FFT，利用交换动量转移 $`-k-l-q`$ 直接完成收缩：
 
 ```math
-E_{x,q}=\frac{1}{2N_k^2}\operatorname{Re}
+E_{x,q}=\frac{1}{2N_k^2}\mathrm{Re}
 \sum_{f,g,r,s} e^{-2\pi i g\cdot q/n}
 \widehat C_{-g}(r,s)^* \widehat V_g(r,s) \widehat C_g(s,r).
 ```

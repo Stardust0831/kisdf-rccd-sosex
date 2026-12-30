@@ -54,8 +54,8 @@ T &= (I+Z)^{-1}(I-Z).
 [The dense solver](kisdf_rccd/direct.py) evaluates the small difference $`L=W^{1/2}-D`$ through the Sylvester equation $`W^{1/2}L+LD=W-D^2`$ to limit cancellation. Exchange enters only in the final energy contraction. Average the following per-block energies over the full transfer mesh.
 
 ```math
-E_{d,q}=\tfrac12\operatorname{Re}\operatorname{Tr}(B^\dagger T),
-\qquad E_{x,q}=-\tfrac12\operatorname{Re}\operatorname{Tr}(K^\dagger T).
+E_{d,q}=\tfrac12\mathrm{Re}\,\mathrm{Tr}(B^\dagger T),
+\qquad E_{x,q}=-\tfrac12\mathrm{Re}\,\mathrm{Tr}(K^\dagger T).
 ```
 
 ### Deterministic k-point ISDF
@@ -68,7 +68,7 @@ A_{r,ikak'}=o_{ki}(r)^*v_{k'a}(r)\sqrt{w_{ikak'}},
 (\epsilon_{k'a}-\epsilon_{ki})^{-1}.
 ```
 
-Pivoted Cholesky picks the largest residual diagonal in $`\operatorname{Re}(AA^\dagger)`$ and generates one column at a time. The inverse-gap option factors the band-pair weights by SVD. For each transfer, an unweighted least-squares fit and FFT Coulomb projection give $`V_q`$ on the selected points. With $`\rho_q`$ the sampled transition densities, $`B=(2/N_k)\rho_q^\dagger V_q\rho_q=UU^\dagger`$.
+Pivoted Cholesky picks the largest residual diagonal in $`\mathrm{Re}(AA^\dagger)`$ and generates one column at a time. The inverse-gap option factors the band-pair weights by SVD. For each transfer, an unweighted least-squares fit and FFT Coulomb projection give $`V_q`$ on the selected points. With $`\rho_q`$ the sampled transition densities, $`B=(2/N_k)\rho_q^\dagger V_q\rho_q=UU^\dagger`$.
 
 ![Successive changes in silicon dRPA and SOSEX as the point count increases](benchmarks/convergence.png)
 
@@ -81,7 +81,7 @@ With $`R_\omega=(D^2+\omega^2 I)^{-1}U`$ and $`\Pi_\omega=2U^\dagger D R_\omega`
 ```math
 \begin{aligned}
 E_{d,q} &= \frac{1}{2\pi}\int_0^\infty
-  [\log\det(I+\Pi_\omega)-\operatorname{Tr}\Pi_\omega]\,d\omega,\\
+  [\log\det(I+\Pi_\omega)-\mathrm{Tr}\,\Pi_\omega]\,d\omega,\\
 H &= Z-I = \frac{4}{\pi}\int_0^\infty
   \omega^2 R_\omega (I+\Pi_\omega)^{-1} R_\omega^\dagger\,d\omega.
 \end{aligned}
@@ -98,7 +98,7 @@ The log determinant bypasses amplitude compression. The trace energy $`-\lVert U
 
 ### Single-FFT SOSEX
 
-Diagonalize $`F^\dagger F=Q_f\operatorname{diag}(\sigma_j^2)Q_f^\dagger`$ and retain columns of $`FQ_f`$ with $`\sigma_j\ge\tau\sigma_1`$. The discarded amplitude has Frobenius norm $`(\sum_{\rm discarded}\sigma_j^4)^{1/2}`$. For each retained column $`f`$, define
+Diagonalize $`F^\dagger F=Q_f\mathrm{diag}(\sigma_j^2)Q_f^\dagger`$ and retain columns of $`FQ_f`$ with $`\sigma_j\ge\tau\sigma_1`$. The discarded amplitude has Frobenius norm $`(\sum_{\rm discarded}\sigma_j^4)^{1/2}`$. For each retained column $`f`$, define
 
 ```math
 C_k(r,s)=\sum_{ia}o_{ki}(r)^* f_{kia} v_{k+q,a}(s).
@@ -107,7 +107,7 @@ C_k(r,s)=\sum_{ia}o_{ki}(r)^* f_{kia} v_{k+q,a}(s).
 On an $`n^3`$ mesh, use an unnormalized forward FFT over momentum. The exchange transfer $`-k-l-q`$ gives
 
 ```math
-E_{x,q}=\frac{1}{2N_k^2}\operatorname{Re}
+E_{x,q}=\frac{1}{2N_k^2}\mathrm{Re}
 \sum_{f,g,r,s} e^{-2\pi i g\cdot q/n}
 \widehat C_{-g}(r,s)^* \widehat V_g(r,s) \widehat C_g(s,r).
 ```
