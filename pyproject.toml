@@ -1,0 +1,36 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "kisdf-rccd-sosex"
+version = "0.1.0"
+description = "Direct ring CCD with periodic k-point ISDF, dRPA and SOSEX"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+authors = [{name = "Jiacheng Xu"}]
+dependencies = ["numpy>=1.26", "scipy>=1.11", "pyscf>=2.15.1,<2.16"]
+
+[project.optional-dependencies]
+test = ["pytest>=8.2", "ruff"]
+plots = ["matplotlib>=3.8"]
+cuda12 = ["cupy-cuda12x>=13.6,<14"]
+
+[project.urls]
+Repository = "https://github.com/Stardust0831/kisdf-rccd-sosex"
+
+[tool.setuptools]
+packages = ["kisdf_rccd"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "--strict-markers"
+markers = [
+    "slow: periodic PySCF integration tests on CPU",
+    "gpu: requires CuPy and an available CUDA device",
+]
+
+[tool.ruff.lint]
+extend-select = ["I"]
