@@ -1,5 +1,7 @@
 # k-ISDF direct ring CCD and SOSEX
 
+**English** | [中文](README_zh.md)
+
 A research implementation of closed-shell direct ring coupled cluster doubles (drCCD) in Python. It pairs an exact dense solver with a compressed periodic solver for direct RPA (dRPA) and second-order screened exchange (SOSEX). Both can use the same fitted Coulomb interaction, so the error from approximating the amplitudes can be measured separately from the error in the fit.
 
 On diamond Si with a 4³ mesh and 208 interpolation points, a 3% singular-value threshold reduced the SOSEX step from 16.69 to 6.83 seconds. The exchange correction changed by −0.028 meV/atom relative to the untruncated result. [See timing conditions](#v100-measurements) and the [five-volume equation of state](#diamond-silicon).
