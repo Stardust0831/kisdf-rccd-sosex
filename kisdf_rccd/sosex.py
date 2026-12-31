@@ -31,6 +31,51 @@ def _distances(mesh):
     return np.minimum(grid, np.asarray(mesh)[:, None] - grid).max(axis=0)
 
 
+def _negative(mesh):
+    return np.ravel_multi_index(-np.indices(mesh).reshape(3, -1), mesh, mode="wrap")
+
+
+def _pairable(mesh, xp, *lines):
+    # Conjugation reverses the Fourier phase if every momentum tensor is
+    # real. Reversing k,l,q does so if each tensor is even. Time reversal
+    # does BOTH and therefore leaves R unchanged. Never test with allclose.
+    if max(mesh) <= 2:
+        return False
+    if all(not bool(xp.any(a.imag)) for a in lines):
+        return True
+    negative = xp.asarray(_negative(mesh))
+    return all(bool(xp.array_equal(a, a[negative])) for a in lines)
+
+
+def _batches(n, m, p, no, itemsize, budget, block, count):
+    # Per displacement: kernel + all shifted virtual lines and a gather.
+    # Per point: FFT product, plan scratch, contiguous FP64 GEMM input
+    # and occupied projections/reduction. Excludes resident input arrays.
+    fixed = n * p * p * itemsize * (1 + 2 * m)
+    point = n * p * (p * (3 * itemsize + 16) + 5 * no * 16)
+    batch = min(count, 4, max(1, budget // (fixed + 2 * point)))
+    width = min(block, max(1, (budget // batch - fixed) // point))
+    return batch, width
+
+
+def _project(a, b, o, mesh, fft):
+    d, p, _, n = b.shape
+    if n <= 27:
+        # For tiny meshes a strided transform can feed GEMM directly.
+        h = a.transpose(3, 0, 1, 2)[:, :, :, None] * b.transpose(3, 0, 1, 2)[:, :, None]
+        h = fft.fftn(h.reshape(*mesh, -1), axes=(0, 1, 2), overwrite_x=True)
+    else:
+        from cupy import cublas
+
+        # Contiguous (R,I,P,S,kx,ky,kz) scratch for one in-place cuFFT.
+        # GEAM writes column-major output, so its transpose is a C view.
+        h = a[:, :, None] * b[:, None]
+        h = fft.fftn(h.reshape(-1, *mesh), axes=(1, 2, 3), overwrite_x=True)
+        h = h.reshape(-1, n)
+        h = cublas.geam("N", "N", 1, h, 0, h).T
+    return (h.reshape(n, -1, p) @ o).reshape(n, d, a.shape[1], p, -1)
+
+
 def _prop(x, decay):
     return (x[:, None] * decay[:, :, None, :]) @ x.conj().swapaxes(1, 2)[:, None]
 
@@ -67,6 +112,7 @@ class Exchange:
     core_hat: np.ndarray
     error_weight: np.ndarray | None
     xp: object = np
+    pairable: bool = False
 
     def bounds(self):
         """Upper bounds on absolute cutoff errors in Ha/cell, indexed by radius.
@@ -124,33 +170,112 @@ class Exchange:
                     total += xp.einsum("lipa,lipa,la->", x, y, self.weights[:, u])
         return -total.real / (4 * n)
 
-    def shells(self, radius=None, block=None, *, workers=1):
+    def _batch(self, rows, block, oc):
+        xp = self.xp
+        fft = _fft(xp)
+        n, m, p, _ = self.occ_hat.shape
+        grid = np.indices(self.mesh).reshape(3, 1, -1)
+        offset = np.asarray(np.unravel_index(rows, self.mesh))[:, :, None]
+
+        def shifted(sign):
+            ids = np.ravel_multi_index(offset + sign * grid, self.mesh, mode="wrap")
+            return xp.asarray(ids)
+
+        def layout(a):
+            return a.copy() if n > 27 else a
+
+        g = layout(self.kernel_hat[shifted(1)].transpose(0, 2, 3, 1))
+        d = layout(self.vir_hat[shifted(-1)].transpose(2, 0, 4, 3, 1))
+        rows = xp.asarray(rows)
+        total = xp.zeros(len(rows))
+        for t in range(m):
+            b = layout(self.vir_hat[:, t].transpose(2, 1, 0))
+            for i in range(0, p, block):
+                sel = slice(i, i + block)
+                x = _project(b[None, sel], g, self.o, self.mesh, fft)
+                x *= self.occ_hat[rows, t, sel, :][None, :, :, :, None]
+                for u in range(m):
+                    z = layout(self.core_hat[:, t, sel, u, :].transpose(1, 2, 0))
+                    y = _project(z[None], d[u], oc, self.mesh, fft)
+                    # Reduce contiguous point/orbital dimensions before l.
+                    w = self.weights[:, u, None, None, None, :]
+                    total += ((x * y).real * w).sum(axis=(2, 3, 4)).sum(axis=0)
+                    del y
+                del x
+        return -total / (4 * n)
+
+    def shells(self, radius=None, block=None, *, workers=1, workspace_bytes=None):
         """Contributions by wrapped infinity-norm shell in Ha/cell.
 
         Use cumsum() for successive cutoff energies. Each worker handles one
         displacement at a time, with at most block points along the I axis.
-        On CUDA the current stream processes all displacements sequentially.
+        CUDA batches displacements on the current stream. workspace_bytes
+        targets temporary storage, with a minimum of one point at one R.
+        It excludes inputs, cached cuFFT plans and allocator overhead.
         """
         dist = _distances(self.mesh)
         radius = dist.max() if radius is None else min(index(radius), dist.max())
         if radius < 0:
             raise ValueError("radius must be nonnegative")
-        n, _, p, _ = self.occ_hat.shape
-        if block is None:
-            # Target about 32 MiB per FFT work array in the I dimension.
-            block = max(1, (32 << 20) // (n * p * p * 16))
-        if block < 1:
+        n, m, p, _ = self.occ_hat.shape
+        xp = self.xp
+        if workspace_bytes is not None and index(workspace_bytes) < 1:
+            raise ValueError("workspace_bytes must be positive")
+        if block is not None and index(block) < 1:
             raise ValueError("block must be positive")
-        shells = self.xp.zeros(radius + 1)
+        # Retain the original point grouping in the serial contraction.
+        serial = block or max(1, (32 << 20) // (n * p * p * 16))
+        shells = xp.zeros(radius + 1)
         selected = np.flatnonzero(dist <= radius)
-        if workers == 1 or self.xp is not np:
+        weights = np.ones(n)
+        if self.pairable:
+            neg = _negative(self.mesh)
+            selected = selected[selected <= neg[selected]]
+            weights[selected] += selected < neg[selected]
+        if xp is not np:
+            pool = xp.get_default_memory_pool()
+            free = xp.cuda.runtime.memGetInfo()[0] + pool.free_bytes()
+            if pool.get_limit():
+                free = min(free, pool.get_limit() - pool.used_bytes())
+            budget = min(workspace_bytes or 2 << 30, free // 3)
+            batch, width = _batches(
+                n,
+                m,
+                p,
+                self.o.shape[-1],
+                self.vir_hat.itemsize,
+                budget,
+                block or p,
+                len(selected),
+            )
+            oc = self.o.conj()
+            first = self._batch(selected[:batch], width, oc)
+            # Large on-site energies can cancel between shells (semicore
+            # states). Use the original FP64 reduction order if p rounding
+            # steps at this scale could exceed 1e-13 Ha. This is a warning
+            # heuristic, independent of the rigorous spatial cutoff bounds.
+            sensitive = self.vir_hat.itemsize == 16 and (
+                float(abs(first).sum()) * p * np.finfo(float).eps > 1e-13
+            )
+            if not sensitive:
+                parts = [first]
+                for j in range(batch, len(selected), batch):
+                    parts.append(self._batch(selected[j : j + batch], width, oc))
+                values = xp.concatenate(parts) * xp.asarray(weights[selected])
+                for r in range(radius + 1):
+                    shells[r] = values[
+                        xp.asarray(np.flatnonzero(dist[selected] == r))
+                    ].sum()
+                return shells
+            serial = min(serial, width)
+        if workers == 1 or xp is not np:
             for r in selected:
-                shells[dist[r]] += self._term(r, block)
+                shells[dist[r]] += weights[r] * self._term(r, serial)
         else:
             with ThreadPoolExecutor(max_workers=workers) as pool:
-                values = pool.map(partial(self._term, block=block), selected)
+                values = pool.map(partial(self._term, block=serial), selected)
                 for r, val in zip(selected, values, strict=True):
-                    shells[dist[r]] += val
+                    shells[dist[r]] += weights[r] * val
         return shells
 
 
@@ -213,6 +338,7 @@ def prepare(factors, cores, taus, *, bounds=False, fft_precision="fp64"):
     n = len(o)
     xp = factors.xp
     fft = _fft(xp)
+    pairable = _pairable(mesh, xp, occ, vir, kernel, cores)
     error_weight = None
     if bounds == "gram":
         error_weight = _gram_weight(factors, _times(taus), occ, vir, kernel, cores)
@@ -233,10 +359,20 @@ def prepare(factors, cores, taus, *, bounds=False, fft_precision="fp64"):
         work(_transform(cores, mesh, fft)),
         error_weight,
         xp,
+        pairable,
     )
 
 
-def exchange(factors, cores, taus, radius=None, *, block=None, fft_precision="fp64"):
+def exchange(
+    factors,
+    cores,
+    taus,
+    radius=None,
+    *,
+    block=None,
+    fft_precision="fp64",
+    workspace_bytes=None,
+):
     """Return q-averaged SOSEX in Ha/cell for cores from solve_cores.
 
     radius=None keeps all displacements. As in prepare, fft_precision
@@ -244,4 +380,4 @@ def exchange(factors, cores, taus, radius=None, *, block=None, fft_precision="fp
     Keeping L displacements costs O(L Nk log Nk) at fixed cell and time grid.
     """
     prepared = prepare(factors, cores, taus, fft_precision=fft_precision)
-    return float(prepared.shells(radius, block).sum())
+    return float(prepared.shells(radius, block, workspace_bytes=workspace_bytes).sum())

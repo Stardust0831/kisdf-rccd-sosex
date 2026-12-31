@@ -13,6 +13,9 @@ def crystal(name, basis, n, grid=21, *, lattice=None):
     a, r, elements = {
         "LiH": (4.083, 0.5, ("Li", "H")),
         "Si": (5.431, 0.25, ("Si", "Si")),
+        "BN": (3.615, 0.25, ("B", "N")),
+        "SiC": (4.36, 0.25, ("Si", "C")),
+        "MgO": (4.212, 0.5, ("Mg", "O")),
     }[name]
     if lattice is not None:
         a = lattice

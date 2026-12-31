@@ -143,8 +143,7 @@ def run(args):
 
     # Warm up the eigensolvers, FFT plans and contraction kernels.
     energies = [b.energy for b in convolution.iter_solve(x, taus, args.tol)]
-    # CUDA visits one displacement at a time with the same scratch shapes.
-    # Measure live allocations here to keep callbacks out of timings.
+    # Measure live allocations separately to keep callbacks out of timings.
     with Peak() if xp is cp else nullcontext() as pool:
         warm = convolution.solve_cores(x, taus, args.tol)
         prep = sosex.prepare(x, warm, taus, bounds=True)
@@ -160,9 +159,14 @@ def run(args):
     )
     rows = []
     for radius in (1, None):
+        pool_peak = peak
+        if xp is cp:
+            with Peak() as live:
+                prep.shells(radius, args.block)
+            pool_peak = max(peak, live.peak / 2**20)
         shells, seconds = timed(prep.shells, radius, args.block, workers=workers)
         print(args.backend, key, radius, shells, seconds)
-        rows.append((radius, seconds, cp.asnumpy(shells)))
+        rows.append((radius, seconds, pool_peak, cp.asnumpy(shells)))
     rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024
     same_core = ""
     if xp is cp:
@@ -170,7 +174,7 @@ def run(args):
         same_core = abs(ref.bounds() - bounds.get()).max()
     output = args.directory / f"{key}-{len(taus)}-{args.tol}-{args.backend}.csv"
     measurements = []
-    for radius, seconds, shells in rows:
+    for radius, seconds, pool_peak, shells in rows:
         measurements.append(
             {
                 "basis": args.basis,
@@ -189,7 +193,7 @@ def run(args):
                 "bounds_s": bounds_s,
                 "shells_s": seconds,
                 "peak_rss_mib": rss,
-                "peak_pool_mib": peak,
+                "peak_pool_mib": pool_peak,
                 "drpa_ha": np.mean(energies),
                 "sosex_ha": shells.sum(),
                 "cutoff_error_ha": shells.sum() - rows[-1][-1].sum(),

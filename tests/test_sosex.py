@@ -22,10 +22,12 @@ def problem(mesh):
     return x, convolution.solve_cores(x, taus), taus
 
 
-def filtered(x, cores, taus, radius, *, three=False):
+def filtered(x, cores, taus, radius, *, three=False, displacement=None):
     """Project one or three propagators by explicit DFT, then sum over q,k,l."""
     grid = np.array(list(np.ndindex(x.mesh)))
     keep = np.minimum(grid, np.array(x.mesh) - grid).max(axis=1) <= radius
+    if displacement is not None:
+        keep = np.arange(len(grid)) == displacement
     phase = np.exp(2j * np.pi * ((grid / x.mesh) @ grid[keep].T))
     projector = phase @ phase.conj().T / len(grid)
 
@@ -51,8 +53,59 @@ def filtered(x, cores, taus, radius, *, three=False):
             third,
             vir[ka],
             optimize=True,
-        ).real
-    return -total / (2 * len(grid) ** 2)
+        )
+    result = -total / (2 * len(grid) ** 2)
+    return result.real if displacement is None else result
+
+
+@pytest.mark.parametrize("symmetry", ["complex", "time_reversal", "real", "even"])
+def test_displacement_symmetry(symmetry):
+    x, _, taus = problem((1, 1, 5))
+    if symmetry in ("time_reversal", "even"):
+        for a in (x.o, x.v, x.eo, x.ev, x.kernel):
+            if symmetry == "time_reversal":
+                a[0] = a[0].real
+                a[[-1, -2]] = a[[1, 2]].conj()
+            else:
+                a[[-1, -2]] = a[[1, 2]]
+    if symmetry == "real":
+        for a in (x.o, x.v, x.kernel):
+            a[:] = a.real
+    z = convolution.solve_cores(x, taus)
+    if symmetry == "time_reversal":
+        np.testing.assert_allclose(z, z[[0, 4, 3, 2, 1]].conj(), atol=1e-13, rtol=0)
+    if symmetry == "even":
+        # Make the sufficient condition exact even if eigh rounds partners differently.
+        z[[-1, -2]] = z[[1, 2]]
+    if symmetry == "real":
+        z = z.real
+    ex = sosex.prepare(x, z, taus)
+    terms = np.array([filtered(x, z, taus, 2, displacement=r) for r in range(5)])
+    np.testing.assert_allclose(
+        [ex._term(r, 2) for r in range(5)], terms.real, atol=1e-13, rtol=0
+    )
+    if symmetry in ("real", "even"):
+        assert ex.pairable
+        expected = terms[1].conj() if symmetry == "real" else terms[1]
+        assert abs(terms[-1] - expected) < 1e-13
+    else:
+        assert not ex.pairable
+        assert abs(terms[1].real - terms[-1].real) > 1e-7
+
+
+@pytest.mark.parametrize("bounds", [True, "gram"])
+def test_half_period_and_paired_shells(bounds):
+    x, z, taus = problem((1, 2, 6))
+    x.o, x.v, x.kernel = x.o.real, x.v.real, x.kernel.real
+    ex = sosex.prepare(x, z.real, taus, bounds=bounds)
+    assert ex.pairable
+    direct = np.array([filtered(x, z.real, taus, r) for r in range(4)])
+    np.testing.assert_allclose(
+        ex.shells(workers=2).cumsum(), direct, atol=1e-13, rtol=0
+    )
+    assert np.all(np.abs(direct - direct[-1]) <= ex.bounds() + 1e-13)
+    with pytest.raises(ValueError, match="workspace_bytes"):
+        ex.shells(workspace_bytes=0)
 
 
 def test_gamma_spin_and_sign():

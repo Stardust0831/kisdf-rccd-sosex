@@ -3,7 +3,7 @@
 import numpy as np
 import pytest
 from test_convolution import system
-from test_sosex import check_fft_precision
+from test_sosex import check_fft_precision, problem
 
 from kisdf_rccd import convolution, sosex, sosex_local
 from kisdf_rccd.direct import closed, energies
@@ -129,6 +129,32 @@ def test_fft_precision(cp):
     check_fft_precision(x, convolution.solve_cores(x, taus), taus)
 
 
+@pytest.mark.parametrize(
+    "mesh,real", [((1, 2, 5), False), ((2, 3, 6), True), ((3, 3, 4), False)]
+)
+@pytest.mark.parametrize("precision,atol", [("fp64", 1e-13), ("fp32", 2e-8)])
+def test_displacement_batches(cp, mesh, real, precision, atol):
+    x, z, taus = problem(mesh)
+    if real:
+        x.o, x.v, x.kernel, z = x.o.real, x.v.real, x.kernel.real, z.real
+    cuda = on_gpu(x, cp), cp.asarray(z), taus
+    for bounds in (True, "gram"):
+        ex = sosex.prepare(*cuda, bounds=bounds, fft_precision=precision)
+        assert ex.pairable == real
+        ref = cp.zeros(max(mesh) // 2 + 1)
+        for i, radius in enumerate(sosex._distances(mesh)):
+            ref[radius] += ex._term(i, 2)
+        before = ex.bounds()
+        for budget in (1, 90_000, 1 << 24):
+            actual = ex.shells(block=2, workspace_bytes=budget)
+            cp.testing.assert_allclose(actual, ref, rtol=0, atol=atol)
+            cp.testing.assert_allclose(actual.sum(), ref.sum(), rtol=0, atol=atol)
+            cp.testing.assert_allclose(
+                ex.shells(1, workspace_bytes=budget), ref[:2], rtol=0, atol=atol
+            )
+        cp.testing.assert_array_equal(before, ex.bounds())
+
+
 def test_vanishing_transfers(cp):
     o = np.tile([1, 0, 0, 1], 3).reshape(6, 2, 1).astype(complex)
     e = np.ones((6, 1))
@@ -147,6 +173,15 @@ def test_vanishing_transfers(cp):
         atol=1e-11,
         rtol=0,
     )
+
+
+def test_large_terms_preserve_fp64_reduction(cp):
+    x, z, taus = problem((2, 3, 6))
+    ex = sosex.prepare(on_gpu(x, cp), cp.asarray(z * 1e8), taus)
+    reference = cp.zeros(4)
+    for r, shell in enumerate(sosex._distances(x.mesh)):
+        reference[shell] += ex._term(r, 3)
+    cp.testing.assert_array_equal(ex.shells(), reference)
 
 
 @pytest.fixture

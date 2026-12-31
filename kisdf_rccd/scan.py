@@ -19,16 +19,26 @@ def clock(xp):
     return perf_counter()
 
 
-def correlation(mf, n, ratio, weighted, xp, cuts=(0.0,), nw=32, compare=False):
+def correlation(
+    mf, n, ratio, weighted, xp, cuts=(0.0,), nw=32, compare=False, *, weighted_fit=False
+):
     """Integrate on a full nonmagnetic mesh via time-reversed q pairs."""
     start = clock(xp)
-    x = Factors.build(mf, (n,) * 3, ratio * mf.cell.nao, xp, weighted=weighted)
+    x = Factors.build(
+        mf,
+        (n,) * 3,
+        ratio * mf.cell.nao,
+        xp,
+        weighted=weighted,
+        weighted_fit=weighted_fit,
+    )
     result = {
         "p": x.o.shape[1],
         "build_s": clock(xp) - start,
         "grid": int(mf.cell.mesh[0]),
         "ratio": ratio,
         "weighted": weighted,
+        "weighted_fit": weighted_fit,
         "nw": nw,
     }
     print("BUILD", json.dumps(result), flush=True)

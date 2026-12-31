@@ -71,7 +71,7 @@ def exact_exchange(mf, mesh, xp=np):
     return -float(total) * cell.vol / (ng * nk) ** 2
 
 
-def run(a, n, ratio, weighted, cut, grid, xp):
+def run(a, n, ratio, weighted, cut, grid, xp, *, weighted_fit=False):
     mf = crystal("Si", "dzvp", n, grid, lattice=a)
     mf.kernel()
     if not mf.converged:
@@ -79,7 +79,7 @@ def run(a, n, ratio, weighted, cut, grid, xp):
     ex = exact_exchange(mf, (n,) * 3, xp)
     ref = mf.e_tot - mf.scf_summary["exc"] + ex
     print("SCF", a, n, mf.e_tot, ex, ref, flush=True)
-    data = correlation(mf, n, ratio, weighted, xp, (cut,))
+    data = correlation(mf, n, ratio, weighted, xp, (cut,), weighted_fit=weighted_fit)
     padded = int(np.count_nonzero(~np.any(np.asarray(mf.mo_coeff), axis=1)))
     data.update(
         a=a,
@@ -98,6 +98,17 @@ if __name__ == "__main__":
     import cupy as cp
     import cupyx
 
-    _, a, n, ratio, weight, cut, grid = sys.argv
+    _, a, n, ratio, weight, cut, grid, *options = sys.argv
+    if options not in ([], ["--weighted-fit"]):
+        raise SystemExit("Optional final argument: --weighted-fit")
     with cupyx.errstate(linalg="raise"):
-        run(float(a), int(n), int(ratio), bool(int(weight)), float(cut), int(grid), cp)
+        run(
+            float(a),
+            int(n),
+            int(ratio),
+            bool(int(weight)),
+            float(cut),
+            int(grid),
+            cp,
+            weighted_fit=bool(options),
+        )
