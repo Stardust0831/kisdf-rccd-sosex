@@ -1,182 +1,155 @@
-# Batched SOSEX and physical convergence on a Tesla V100
+# Spin-resolved drCCD and SOSEX on a Tesla V100
 
-On Si 5³/104, batching cuts the FP64 post-fit time from 49.30 to 28.40 s (**1.736×**). On 4³/104 the FP64 total increases by 4.2%. **Time reversal alone cannot halve the displacement sum.** Exact pairing requires a stronger verified condition. **Keep FP64 for MgO**, where opposing shells (`+131.785` and `−131.672 Ha/cell`) are three orders of magnitude larger than their sum (`+0.113 Ha/cell`), causing `complex64` FFT roundoff to blow up. For Si, halving the fit to 156 weighted points preserves the shape of each finite-mesh EOS within 0.742 meV/atom while leaving the 5³ prediction error near −16.4 meV/atom.
+For H and H₂⁺, SOSEX cancels direct ring correlation exactly in all four FP64 calculations. For three molecular energy differences, adding SOSEX on PBE orbitals increases the mean absolute error against UCCSD(T) from 0.135 to 0.349 eV. The periodic results distinguish numerical agreement at fixed interaction from errors in the fit, basis and finite crystal.
 
-The [earlier study at `421b333`](https://github.com/Stardust0831/kisdf-rccd-sosex/blob/421b333/REPORT.md) covers CPU comparisons, point selection, Gram bounds, `Factors.build` optimization, and V100 FP16 Tensor Core experiments. All new runs below used one 16 GiB Tesla V100-SXM2 on the [Open-SAI cluster](https://www.open-sai.com/?lang=en-US) with CUDA 12.4.1, Python 3.12, CuPy 13.6.0, PySCF 2.15.1, NumPy 2.5.5, and SciPy 1.18.1. Only the unweighted 312-point EOS series comes from the archived data. Every primitive cell contains two atoms, so `1 Ha/cell = 27211.386 / 2 = 13605.693 meV/atom`.
+The [previous report](https://github.com/Stardust0831/kisdf-rccd-sosex/blob/f018c4efc7d72d02cdb87bffee1598bfca308bfe/REPORT.md) documents the restricted algorithm, displacement symmetries, precision tests and Si equation of state.
 
-## Which displacements can be paired?
+## Spin and normalization
 
-Let $`N`$ be the number of k points. The [exchange contraction](kisdf_rccd/sosex.py) expands only the first occupied propagator, with $`O_t(k)=\sum_R e^{ik\cdot R}\widehat O_t(R)`$ and $`\widehat O_t(R)=N^{-1}\sum_h e^{-ih\cdot R}O_t(h)`$. Wave vectors include the reciprocal lattice factor. Define
+The model uses collinear orbitals, integer occupations and positive excitation gaps. Molecular integrals assume real orbitals. In a periodic cell each spin has a constant occupied count across the ordered Γ-centered mesh. At transfer $q$ a row $p=(\sigma,k,i,a)$ has gap $D_p=\epsilon^\sigma_{k+q,a}-\epsilon^\sigma_{k,i}$. Stack rows in α, β order. An empty occupied or virtual space contributes zero rows.
 
-```math
-F(h,k,l,q) =
-\sum_{t,u,I,J,P,S}
- O_t(h)_{IP} A_t(k+q)_{SI}
- O_u(l)_{SJ} A_u(l+q)_{JP}
- V(-k-l-q)_{PS}^{*} Z(q)_{tI,uJ},
-```
-
-where $`V=2\,\mathrm{kernel}/N`$. The complex term and the reported energy are
+On points $I$, write $R_{pI}=\phi^\sigma_{ki}(I)\phi^{\sigma *}_{k+q,a}(I)$. With $N$ k points and $V_q=C_q C_q^\dagger$ the projected Coulomb matrix, the interaction is
 
 ```math
-C_R=-\frac{1}{4N^2}\sum_{h,k,l,q}e^{i(k-h)\cdot R}F(h,k,l,q),
-\qquad E_R=\mathrm{Re}\, C_R .
+U=N^{-1/2}\begin{bmatrix}R_\alpha\\R_\beta\end{bmatrix}C_q,
+\qquad B=UU^\dagger,\qquad
+K=\frac{1}{N}\begin{bmatrix}K_{\alpha\alpha}&0\\0&K_{\beta\beta}\end{bmatrix}.
 ```
 
-The Fourier phase gives three distinct cases:
+Each density preserves spin. The direct integral couples the two densities independently. Crossing the virtual lines adds the spin overlaps $\langle\sigma|\tau\rangle\langle\tau|\sigma\rangle=\delta_{\sigma\tau}$. For molecules $B_{ia,jb}=(ia|jb)$ and $K_{\sigma\sigma,ia,jb}=(ib|ja)$. For Bloch orbitals the partner of $(l,j)\to(l+q,b)$ is time reversed, so the crossed pair carries transfer $-k-l-q$.
 
-* **Real tensors at each momentum.** $`F^*=F`$, hence $`C_{-R}=C_R^*`$. Real orbitals alone leave the kernel and core conditions to check.
-* **Even tensors.** Reversing all four momenta gives $`F(-h,-k,-l,-q)=F(h,k,l,q)`$ and thus $`C_{-R}=C_R`$. The same proof works with a common permutation of all point labels provided it maps every tensor to its inverted partner. The implementation checks the identity permutation.
-* **Time reversal.** Here $`F(-h,-k,-l,-q)=F(h,k,l,q)^*`$. Reversing all momenta in $`C_R^*`$ restores the original phase, proving $`C_R^*=C_R`$ separately for each $`R`$. No equality between opposite displacements follows. Hermiticity can exchange the two occupied lines, moving the Fourier restriction to the other line.
+Writing $D$ for the diagonal gap matrix gives the stabilizing solution
 
-[Explicit DFT tests](tests/test_sosex.py) use a five-point chain, seed 456, three points, two occupied and three virtual orbitals, and shared times 0 and 0.65. The time-reversal case conjugates both orbital sets and the kernel on negative momenta, sets the origin real, and solves for the cores (which obey time reversal to within `1e-13`). Individual signed energies in Ha/cell:
+```math
+\begin{aligned}
+0 &= DT+TD+(I+T)B(I+T),\\
+W &= D^{1/2}(D+2B)D^{1/2},\quad Z=D^{-1/2}W^{1/2}D^{-1/2},\\
+T &= (I+Z)^{-1}(I-Z),\\
+E_{\rm dRPA} &= \frac{1}{2N}\sum_q {\rm Re}\,{\rm Tr}(B_q^\dagger T_q),\\
+E_{\rm SOSEX} &= -\frac{1}{2N}\sum_q {\rm Re}\,{\rm Tr}(K_q^\dagger T_q).
+\end{aligned}
+```
 
-| Input | $`E_{+1}`$ | $`E_{-1}`$ | Pair |
-|---|---:|---:|---|
-| Independent complex | 0.000749543684411 | 0.000766306520581 | No |
-| Time reversal | 0.000094126922515 | 0.000091411428841 | No |
-| All real | 0.000275922415512 | 0.000275922415512 | Yes |
-| Even in momentum | 0.000574227397297 | 0.000574227397297 | Yes |
+Multiplying the first equation on both sides by $(I+T)^{-1}$ gives $ZDZ=D+2B$ with $Z=(I-T)(I+T)^{-1}$. The positive square root selects the branch continuous from $T=0$ at zero coupling. [The dense solver](kisdf_rccd/direct.py) evaluates $Z-I$ through a Sylvester identity. Optional `refine=True` takes one Newton step using the same eigenvectors. Independent Casida frequencies are singular values of $D^{1/2}\mathrm{chol}(D+2B)$. The energy is half the sum of frequencies minus half the trace of $D+B$, evaluated in a cancellation-resistant form.
 
-The time-reversal counterexample differs by `2.7155e-6 Ha/cell`. The code checks the actual propagators, scaled kernel, and cores with exact comparisons before casting or transforming them. It combines partners of the same wrapped maximum-norm radius. For mesh lengths $`n_j`$, $`s=\prod_j\gcd(n_j,2)`$ displacements are self-inverse (weight 1) and all other representatives carry weight 2, giving $`(N+s)/2`$ evaluations (14, 36, and 63 representatives on eligible 3³, 4³, and 5³ meshes). Both cutoff bounds still use the complete occupied spectrum. The crystal benchmarks use all displacements.
+* **Restricted limit.** Identical spin orbitals rotate into symmetric and antisymmetric combinations. Only the symmetric combination sees $2RVR^\dagger/N$ for a single spatial block $R$. Its amplitude equals the restricted amplitude. Both diagonal spin blocks carry half that amplitude, giving the original exchange trace.
+* **One electron.** With one occupied spin orbital, interchanging $a,b$ leaves the real molecular Coulomb integral unchanged. Thus $B=K$ and the two traces cancel for any common amplitude. A PBE orbital can still differ from the one-electron HF minimizer.
+* **Second order.** The linear term is $T^{(1)}_{pr}=-B_{pr}/(D_p+D_r)$. For canonical molecular UHF, SS is the sum over spins of $\frac12\mathrm{Re}\langle B_{\sigma\sigma}-K_{\sigma\sigma},T^{(1)}_{\sigma\sigma}\rangle_F$. OS is $\mathrm{Re}\langle B_{\alpha\beta},T^{(1)}_{\alpha\beta}\rangle_F$. The two conjugate OS blocks remove the factor of one half, giving the PySCF UMP2 partition.
 
-## CUDA implementation and timing
+## Compression
 
-The earlier implementation rolls two grids per displacement and repeatedly performs short strided FFTs. The new path gathers shifts for up to four displacements and batches the point blocks with them. On meshes of at most 27 k points an interleaved transform writes GEMM input directly. Larger transforms use contiguous trailing mesh dimensions and in-place cuFFT, with `cuBLAS GEAM` writing the transposed layout once. The narrow occupied projection uses FP64 in both modes. Reducing contiguous point and orbital axes before momentum avoids a general tensor contraction for each pair of times.
+[Factors.build](kisdf_rccd/isdf.py) selects shared points from the mean of the active spin Grams. For a transfer the cross-Gram is proportional to $\sum_\sigma A_\sigma w_\sigma A_\sigma[I,:]^\dagger$, where $A_\sigma$ contains occupied-conjugate times virtual products. The same scale cancels in the point pseudoinverse. `weighted=True` and `weighted_fit=True` independently choose $w=1/D$ for selection and fitting. For explicit-spin pair tables up to 64 MiB, direct SVD of the sampled products with the requested weights avoids squaring the condition number. The relative singular cutoff of $10^{-6}$ corresponds to the Gram eigenvalue cutoff of $10^{-12}$.
 
-The default workspace target is the smaller of 2 GiB and a third of available device memory, including reusable CuPy pool blocks and respecting the pool limit. Set `workspace_bytes` on `shells` or `exchange` to lower the target. The estimate includes both shifted lines and scratch storage, with a minimum of one displacement and one point; inputs, allocator overhead, and cached plans are additional. CPU workers retain their original point blocking. In FP64 the first batch also estimates rounding sensitivity from $`P\varepsilon\sum_R |E_R|`$ over that batch; above `1e-13 Ha` the calculation retains serial sum order within the available point budget, protecting strongly cancelling shells such as MgO without altering truncation bounds.
+[Woodbury](kisdf_rccd/compressed.py) uses stacked $U$ or a sum of spin responses, $\Pi=U^\dagger[2D/(D^2+\omega^2)]U$. The Nyström factor $T\simeq-FF^\dagger$ splits by rows for exchange. For [Laplace–Galerkin](kisdf_rccd/convolution.py), $W_t=e^{-tD}R$ and the time-pair moments are
 
-Each [pair](benchmarks/paired.py) shares a frozen fit, process, GPU, two time nodes, `s_tol=1e-10`, `bounds="gram"`, and full shells. The pristine `421b333` package supplies the old exchange code; the Galerkin solver is unchanged. Total seconds include one synchronized solve, preparation, bounds, and all shell energies after warm-up, with plan caches cleared for each version. SCF and fitting are excluded. A second run brackets inner FFT and matrix multiply calls with CUDA events and records maximum live CuPy pool allocations, including factors and plan workspace. Timings are single runs, so small differences near unity should be interpreted cautiously.
+```math
+M_j(t+u)=\sum_\sigma R_\sigma^\dagger D_\sigma^j
+e^{-(t+u)D_\sigma}R_\sigma .
+```
 
-### Silicon
+One projected Riccati solve gives a shared core $G_q$ with $T_q\simeq W G_q W^\dagger$. The [displacement FFT](kisdf_rccd/sosex.py) contracts each $W_\sigma G_q W_\sigma^\dagger$ separately. Its internal kernel $2V/N$ times the outer factor $-1/(4N)$ gives $-V/(2N^2)$ per explicit spin. Kernel and core transforms are shared. Absolute shell-tail bounds add by the triangle inequality. `bounds="gram"` uses each spin's right-line Gram. The sum of FP32 roundoff indicators controls a common fallback to FP64. This heuristic covers a different error source from the spatial bound.
 
-Each cell shows `old → new`. The last two columns give absolute SOSEX differences at the **same FFT precision**. Point selection and fitting are unweighted. Speedup is old total divided by new total.
+## Molecular benchmarks
 
-| Mesh / $`P`$ | FFT bits | Total s | FFT s | GEMM s | Live MiB | Speedup | Δ Ha/cell | Δ meV/atom |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| 3³ / 104 | 64 | 1.564 → 1.452 | 0.792 → 0.715 | 0.212 → 0.193 | 145.3 → 634.7 | 1.077× | 1.39e−17 | 1.89e−13 |
-| 3³ / 104 | 32 | 1.320 → 1.275 | 0.450 → 0.443 | 0.359 → 0.337 | 106.4 → 1249.3 | 1.036× | 0 | 0 |
-| 4³ / 104 | 64 | 7.293 → 7.601 | 4.081 → 3.233 | 1.197 → 1.067 | 250.3 → 1161.1 | 0.959× | 5.55e−17 | 7.55e−13 |
-| 4³ / 104 | 32 | 6.584 → 5.736 | 2.858 → 1.629 | 2.042 → 1.900 | 214.2 → 1323.7 | **1.148×** | 2.78e−17 | 3.78e−13 |
-| 4³ / 208 | 64 | 58.854 → 54.678 | 34.907 → 25.919 | 12.305 → 8.484 | 851.2 → 1541.6 | 1.076× | 1.11e−16 | 1.51e−12 |
-| 4³ / 208 | 32 | 49.404 → 39.744 | 22.017 → 13.031 | 19.359 → 15.159 | 851.2 → 1515.2 | **1.243×** | 1.39e−17 | 1.89e−13 |
-| 5³ / 48 | 64 | 5.356 → 3.925 | 3.220 → 1.321 | 0.517 → 0.425 | 144.9 → 1046.3 | **1.365×** | 1.39e−17 | 1.89e−13 |
-| 5³ / 48 | 32 | 3.863 → 3.104 | 1.482 → 0.652 | 0.845 → 0.741 | 107.3 → 1225.5 | **1.245×** | 2.78e−17 | 3.78e−13 |
-| 5³ / 104 | 64 | 49.303 → 28.400 | 36.048 → 13.408 | 6.433 → 4.017 | 418.2 → 1240.6 | **1.736×** | 0 | 0 |
-| 5³ / 104 | 32 | 30.413 → 20.605 | 16.693 → 6.566 | 9.808 → 7.172 | 418.2 → 1402.5 | **1.476×** | 1.39e−17 | 1.89e−13 |
+[All totals and diagnostics](benchmarks/open_molecules.csv) use fixed geometries from [the driver](benchmarks/open_molecules.py), all-electron def2-SVP, unrestricted HF and unrestricted PBE. PySCF supplies UMP2, UCCSD and perturbative triples on UHF orbitals. For one electron all pair-correlation reference terms vanish analytically. The V100 solves the dense ring equation in FP64 with one refinement step. EXX on PBE orbitals is the HF energy functional evaluated on the PBE density matrix, including nuclear repulsion. The two ring columns use PBE gaps. The CSV also includes the UHF-orbital series.
 
-Across all 13 FP64 pairs, the maximum differences were `4e-15 Ha/cell` for total SOSEX and `5.55e-15 Ha/cell` for any shell. The Gram and triangle bounds agreed identically. The [26 paired rows](benchmarks/displacement_pairs.csv) give the two shell vectors, per-stage timings, FFT call counts, and the separate change from using FP32.
+| Species | UCCSD(T) total, Ha | EXX + dRPA error, mHa | With SOSEX, mHa |
+|---|---:|---:|---:|
+| H | −0.499278 | −13.03 | +0.02 |
+| H₂⁺ | −0.599966 | −22.05 | +0.54 |
+| O | −74.839096 | −73.53 | +15.56 |
+| OH | −75.492057 | −82.74 | +20.81 |
+| NH₂ | −55.685000 | −84.90 | +21.36 |
+| CH₃ | −39.686865 | −85.79 | +17.28 |
+| CN | −92.407101 | −112.10 | +57.29 |
+| O₂ triplet | −149.851592 | −139.32 | +60.71 |
+| NO | −129.482241 | −130.87 | +51.45 |
+| H₂O | −76.176926 | −87.66 | +24.55 |
+| H₂O⁺ | −75.733467 | −84.37 | +20.92 |
 
-The largest gain is at 5³/104 FP64, where inner FFT time falls by 22.64 s while the live pool grows by 822.4 MiB. At 4³/104 FP64 the FFT and GEMM savings total 0.98 s, while remaining time (shifting, transposition, reduction, allocation, and host overhead) grows by about 1.29 s.
+CN has substantial UHF spin contamination, $\langle S^2\rangle=1.176$ versus 0.750 for a pure doublet. Its UHF-based coupled-cluster reference warrants caution. The smaller absolute total-energy errors after SOSEX do not carry over to these reactions.
 
-## Shared Laplace nodes in silicon
+[Energy differences](benchmarks/open_reactions.csv) use products minus reactants, multiplied by 27.211386 eV/Ha. Water ionization is vertical with a free electron of zero energy. Dissociation energies use a triplet O atom, with no thermal or zero-point terms.
 
-These diamond Si calculations use `a = 5.431 Å`, GTH-DZVP on PBE/GTH-PBE orbitals, 4 occupied and 22 virtual bands, a 21³ real-space grid, SCF tolerance `1e-9 Ha`, uniform point selection, and `weighted_fit=True`. The [node scan](benchmarks/laplace.py) uses the default shared grid (zero plus a geometric sequence from $`2/\Delta_{\max}`$ to $`4/\Delta_{\min}`$), FP64, `bounds="gram"`, and all shells.
-
-The [dense references](benchmarks/dense_references.csv) come from [direct transition-space solves](benchmarks/fft_reference.py). At 2³, `P = 0` denotes full-grid FFTDF with no point fit or node projection (`−0.283469545216` dRPA and `+0.100381087950` SOSEX in Ha/cell). At 3³ and 4³ the common comparator is the dense **weighted 208-point fit** on that mesh.
-
-Each entry gives signed error in $`E_{\rm dRPA}+E_{\rm SOSEX}`$ (meV/atom) followed by elapsed seconds. Bold entries are Pareto-optimal within the mesh by absolute total error and time. The [36-row CSV](benchmarks/laplace_convergence.csv) also compares each row against its **own** dense fit to isolate node and rank errors.
-
-| Mesh / $`P`$ | $`m = 2`$ | $`m = 4`$ | $`m = 6`$ | $`m = 8`$ |
+| Method | H₂O ionization, eV | O₂ → 2 O, eV | OH → O + H, eV | MAE, eV |
 |---|---:|---:|---:|---:|
-| 2³ / 104 | **+4.19356 / 0.24** | −8.22270 / 0.53 | −7.07178 / 0.95 | −7.07271 / 1.52 |
-| 2³ / 156 | +9.54000 / 0.50 | **−1.30716 / 1.28** | **−0.68856 / 2.52** | −0.69247 / 4.14 |
-| 2³ / 208 | +8.14922 / 0.89 | **−0.51682 / 2.59** | **−0.24788 / 5.27** | −0.25027 / 9.00 |
-| 3³ / 104 | **−11.95050 / 1.48** | −10.71622 / 4.50 | −7.71264 / 8.55 | −7.67726 / 14.26 |
-| 3³ / 156 | **−5.48143 / 4.09** | −3.54508 / 13.00 | **−0.89761 / 26.78** | **−0.86794 / 45.33** |
-| 3³ / 208 | **−3.15386 / 8.98** | −2.09327 / 29.85 | **−0.02210 / 65.05** | **−0.00008 / 109.03** |
-| 4³ / 104 | **−14.09488 / 7.62** | −9.39186 / 23.75 | **−6.20979 / 49.23** | −6.16963 / 84.45 |
-| 4³ / 156 | **−8.80366 / 23.42** | **−3.68623 / 76.46** | **−0.81732 / 160.37** | **−0.78381 / 275.93** |
-| 4³ / 208 | −6.55532 / 54.59 | −2.38948 / 180.65 | **−0.02567 / 380.55** | **−0.00014 / 654.31** |
+| UCCSD(T) | 12.067 | 4.718 | 4.182 | 0 |
+| UCCSD | 12.043 | 4.499 | 4.157 | 0.090 |
+| UMP2 | 12.237 | 5.222 | 4.170 | 0.228 |
+| PBE | 12.383 | 6.432 | 4.568 | 0.805 |
+| EXX + dRPA on PBE | 12.157 | 4.508 | 4.078 | 0.135 |
+| EXX + dRPA + SOSEX on PBE | 11.968 | 3.913 | 4.039 | 0.349 |
+| UHF + dRPA | 11.946 | 3.951 | 3.779 | 0.431 |
+| UHF + dRPA + SOSEX | 11.728 | 3.449 | 3.772 | 0.673 |
 
-Maximum absolute deviations from each fit's own dense solution across all nine Si combinations (meV/atom):
+For O₂, the SOSEX increment to the dissociation energy is $(2\times0.089087-0.200034)\times27.211386=-0.595$ eV. It lowers an already underestimated energy.
 
-| Nodes | dRPA | SOSEX | Total |
-|---:|---:|---:|---:|
-| 2 | 22.887394 | 20.010668 | 11.266542 |
-| 4 | 2.146044 | 5.368464 | 3.222420 |
-| **6** | **0.003777** | **0.044125** | **0.040348** |
-| 8 | 0.000152 | 0.000531 | 0.000416 |
+## Rare-gas crystals
 
-Six nodes bring the total within 0.041 meV/atom of the dense solution for each fitted interaction. At 4³/208, going to eight nodes costs another 273.76 s to reduce that difference from 0.02567 to 0.00014 meV/atom. The 2³/208 FFTDF discrepancy stays close to 0.25 meV/atom even with eight nodes, where point fitting limits accuracy.
+[Full-grid V100 FFTDF results](benchmarks/rare_gas.csv) use one atom per primitive fcc cell, GTH-DZVP, GTH-PBE pseudopotentials and frozen PBE orbitals. The [driver](benchmarks/rare_gas.py) uses Ewald-corrected EXX and dense direct and crossed integrals with the FFTDF zero-mode convention. The reference lattice constants and cohesive energies are from [Tran et al., Table III](https://arxiv.org/abs/1903.00284), CCSD(T) including two-, three- and four-body terms without zero-point motion.
 
-## Four materials
+Each bulk mesh of $n^3$ k points and $g^3$ grid points is paired with a single atom in an $n$-fold linear expansion at Γ on $(ng)^3$ points. This preserves real-grid spacing and reciprocal sampling of the supercell. The atomic reference retains periodic images. No ghost-basis correction was applied. Positive values indicate binding, $E_{\rm coh}=(E_{\rm dilute}-E_{\rm bulk})\times27211.386$ meV/atom.
 
-GTH-PBE pseudopotentials, GTH-DZVP orbitals, restricted PBE, a 21³ real-space grid, and a Γ-centered mesh are common to all cases. The two-atom fcc cells use conventional lattice parameters of 4.083 Å (rocksalt LiH), 3.615 Å (zincblende BN), 4.360 Å (3C SiC), and 4.212 Å (rocksalt MgO), with uniform point selection, `weighted_fit=True`, and full shells with Gram bounds.
+| Solid | $a$, Å | $g$ | $n$ | PBE | EXX | dRPA increment | EXX + dRPA | With SOSEX | Reference |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Ne | 4.30 | 41 | 2 | 52.41 | −19.24 | 23.94 | 4.70 | 0.06 | 26 |
+| Ne | 4.30 | 41 | 3 | 46.32 | −8.79 | 18.57 | 9.78 | 6.58 | 26 |
+| Ar | 5.25 | 29 | 2 | −85.66 | −170.57 | 51.82 | −118.75 | −122.57 | 88 |
+| Ar | 5.25 | 29 | 3 | −1.12 | −83.07 | 57.22 | −25.85 | −29.13 | 88 |
 
-The [96 accuracy measurements](benchmarks/materials_accuracy.csv) span both precisions, three point counts, and four node counts on 2³. Signed errors relative to full-grid FFTDF in meV/atom at `P = 208` and `m = 8`:
+At $n=3$, refining Ne from $g=35$ to 41 changes the corrected energy by 0.26 meV/atom. For Ar, $g=25$ to 29 changes it by less than 0.001 meV/atom. Changing $n$ shifts the fine-grid Ar result by 93.44 meV/atom. Both the k mesh and reference image separation vary in that comparison. Ring correlation gives an attractive contribution in both solids. SOSEX weakens it by about 3.2 meV/atom. Ar remains unbound, and the finite-size and basis errors preclude a quantitative claim of better cohesion.
 
-| Crystal | dRPA | SOSEX FP64 | SOSEX FP32 | Total FP64 | Total FP32 |
-|---|---:|---:|---:|---:|---:|
-| LiH | +0.00147 | −0.00029 | −0.00055 | +0.00119 | +0.00092 |
-| BN | +0.42843 | −0.00713 | −0.00711 | +0.42130 | +0.42132 |
-| SiC | −0.13378 | +0.00873 | +0.00876 | −0.12505 | −0.12502 |
-| MgO | −0.94232 | −5.80647 | **−402.62025** | −6.74879 | **−403.56257** |
+## Spin-polarized periodic crystal
 
-Same-GPU timings below use `P = 104` and `m = 2`. The last column isolates the precision change in the new implementation. Both speedup columns compare to the `421b333` baseline at equal precision.
+[The O₂ driver](benchmarks/open_crystal.py) models one triplet molecule aligned along $z$ in a tetragonal 3.8 × 3.8 × 4.9 Å cell with a 1.2075 Å bond. Periodic replicas have parallel spin. This is a model insulating crystal, with no claim about the magnetic ground state of solid oxygen. KUKS/PBE converged at a $10^{-10}$ Ha energy tolerance with GTH-DZVP, GTH-PBE, a 19 × 19 × 25 real-space grid and a 2 × 2 × 1 k mesh. There are seven α and five β occupied bands, 952 transitions per transfer and positive same-spin indirect gaps of 0.377871 and 0.280640 Ha.
 
-| Crystal | Mesh | FP64 old → new (s) | Speedup | FP32 old → new (s) | Speedup | FP32 − FP64 (meV/atom) |
-|---|---:|---:|---:|---:|---:|---:|
-| LiH | 3³ | 1.554 → 1.459 | 1.065× | 1.311 → 1.253 | 1.046× | +0.97041 |
-| LiH | 4³ | 7.132 → 7.524 | 0.948× | 6.486 → 5.628 | 1.152× | −0.070975 |
-| BN | 3³ | 1.595 → 1.460 | 1.092× | 1.335 → 1.288 | 1.037× | +0.00060121 |
-| BN | 4³ | 7.255 → 7.608 | 0.954× | 6.593 → 5.726 | 1.151× | −0.001393 |
-| SiC | 3³ | 1.585 → 1.455 | 1.089× | 1.348 → 1.281 | 1.052× | +0.00075735 |
-| SiC | 4³ | 7.215 → 7.579 | 0.952× | 6.575 → 5.710 | 1.152× | −0.00072326 |
-| MgO | 3³ | 1.582 → 1.777 | 0.890× | 1.339 → 1.285 | 1.042× | **+8508.4** |
-| MgO | 4³ | 7.351 → 7.768 | 0.946× | 6.702 → 5.779 | 1.160× | **+74907** |
+[Measurements](benchmarks/open_crystal.csv) use `weighted_fit=True`, unweighted point selection, `shared_taus`, `s_tol=1e-10`, `bounds="gram"`, FP64 and every displacement. Each error is absolute in Ha/cell relative to a dense solution with the same fitted interaction. Timings are individual synchronized runs. Pool MiB counts CuPy reserved blocks including reusable memory at the end of the calculation. It excludes allocations outside the pool. Plan caches and free blocks were cleared before each run.
 
-**Precision limit & automatic FP32 guard.** At 3³/104, FP64 MgO has `+131.785` and `−131.672 Ha/cell` in its first two shells, leaving `+0.112855 Ha/cell`. [Spectral diagnostics](benchmarks/conditioning.md) trace this cancellation primarily to near-linear-dependence in the ISDF sample Gram (`cond G ~ 7e11`), where cutting the weak directions (`fit_tol = 1e-6`) collapses the origin shell from `5499.65` to `0.536 Ha/cell` at the unacceptable cost of `+126.90 meV/atom` dRPA error. The default FP64 thresholds and shells are therefore left bit-for-bit unchanged (zero diff across all 32 five-material FP64 checks), while `fft_precision="fp32"` now runs a `0.51 ms` pre-cast scale guard (`RuntimeWarning` + automatic fallback to FP64 when $`s > 10^{-4}`$, catching all 17 MgO cases and 2 ill-conditioned low-$`P`$ LiH cases with `0.0 Ha/cell` error while preserving full FP32 speed on Si, BN, and SiC). A Gram bound covers only the error from omitting displacements.
+| Points | Nodes | dRPA error | SOSEX error | Galerkin s | Prepare and bound s | Shells s | Pool MiB |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 48 | 2 | 2.63e−4 | 6.21e−4 | 0.083 | 0.054 | 0.009 | 50.5 |
+| 48 | 4 | 2.50e−7 | 3.03e−6 | 0.094 | 0.039 | 0.015 | 57.3 |
+| 48 | 6 | 1.45e−9 | 6.36e−8 | 2.209 | 0.087 | 0.031 | 69.4 |
+| 72 | 2 | 6.39e−5 | 3.68e−5 | 0.056 | 0.018 | 0.014 | 148.7 |
+| 72 | 4 | 5.89e−8 | 2.59e−6 | 0.105 | 0.045 | 0.038 | 175.4 |
+| 72 | 6 | 5.27e−10 | 2.50e−8 | 0.178 | 0.078 | 0.081 | 211.2 |
 
-## Finite size and silicon EOS
+Fitting took 0.271 s for 48 points and 0.105 s for 72, including first-use overhead. The 48-point six-node solve is a timing outlier. Dense dRPA + SOSEX changes from −0.290845 to −0.307442 Ha/cell between the two fits, a shift of 16.60 mHa/cell. This dominates the remaining time-basis error. For 72 points and six nodes, omitting nonlocal shells would change SOSEX by $7.78\times 10^{-7}$ Ha/cell while the Gram bound is 45.04 Ha/cell. This loose bound gives no useful cutoff here.
 
-This comparison uses the [original five volumes](benchmarks/si_eos.csv), `a = 5.350, 5.395, 5.440, 5.530, 5.620 Å`. Each of the [20 weighted calculations](benchmarks/si_eos_weighted.csv) reconverges PBE on a 25³ real-space grid. Both series use the 32-frequency compressed solver with the 1% singular-value threshold, independent of the Laplace timings. The point count drops from 312 unweighted to 156 with inverse-gap fitting; the shared reference $`E_{\rm ref}=E_{\rm PBE}-E_{\rm xc}^{\rm PBE}+E_{\rm EXX}`$ agrees within `7.2e-15 Ha/cell` across series.
+## Verification and reproduction
 
-At 5.44 Å, let $`x_n=1/n^3`$ and predict the 5³ value from the 3³ and 4³ values by
+One Tesla V100-SXM2 with 16 GiB, CUDA 12.4.1, Python 3.12, NumPy 2.5.5, SciPy 1.18.1, PySCF 2.15.1 and CuPy 13.6.0 ran the full suite. All 84 tests passed with zero skips. Ruff lint and format checks passed. [Explicit-spin tests](tests/test_spin.py) include both NumPy and CuPy, an empty β space, independent complex orbitals, FP32 fallback, and a comparison of crossed FFTDF matrix elements against PySCF at non-self-inverse transfers.
 
-```math
-\widehat E_5 = E_3 + (E_4-E_3)(x_5-x_3)/(x_4-x_3).
-```
+| Check | Result |
+|---|---|
+| Identical restricted and explicit-spin orbitals | Each dRPA and SOSEX difference ≤ 1e−13 Ha for H₂O, N₂ and He on HF and PBE orbitals, and ≤ 1e−13 Ha/cell for Si and LiH on PBE orbitals |
+| H and H₂⁺ | dRPA + SOSEX = 0 in all four molecular runs |
+| First-order amplitudes vs PySCF UMP2 | Both SS and OS errors ≤ 1.12e−16 Ha across the molecular set |
+| Dense residual and Casida | Maximum Frobenius residual 6.68e−15 Ha and maximum energy difference 7.22e−16 Ha across the two orbital series |
+| Periodic KUKS | Maximum pairwise energy difference below 2e−15 Ha/cell in the run below |
 
-The [component data](benchmarks/si_finite_size.csv) include 2³ for context. Errors below are $`(\widehat E_5-E_5)\times 13605.693`$ in meV/atom (the reference subtotal already includes EXX):
+The periodic precision test uses three H atoms with two occupied α bands and one β band, GTH-SZV, two k points, six weighted points, a weighted fit and two shared time nodes. Both devices build the factors independently from the same converged KUKS orbitals. Eight transitions per transfer allow the Galerkin span to recover the dense answer for this fitted interaction. The larger O₂ calculation above measures truncation separately.
 
-| Fit | EXX | Remaining reference | Reference subtotal | dRPA | SOSEX | Total |
-|---|---:|---:|---:|---:|---:|---:|
-| 312 uniform | −17.36874 | −11.27330 | −28.64204 | +12.26732 | −0.01607 | −16.39080 |
-| 156 weighted | −17.36874 | −11.27330 | −28.64204 | +12.13221 | +0.15905 | −16.35078 |
+| Method | dRPA, Ha/cell | SOSEX, Ha/cell |
+|---|---:|---:|
+| Dense CPU | −0.02950757304294411 | 0.01497075567716881 |
+| Galerkin CPU | −0.02950757304294416 | 0.01497075567716883 |
+| Galerkin V100 | −0.02950757304294608 | 0.01497075567716910 |
 
-**Long-wavelength terms.** The residual changes by just 0.040 meV/atom between fits. In a gapped solid the independent-particle response head scales as $`q^2`$ and its wings as $`q`$, giving finite, direction-dependent terms after Coulomb symmetrization. A constant missing-cell correction $`c/N_k`$ cancels identically in the predictor above. A quantitative correction study would need direction-resolved small-$`q`$ matrix elements, integration over the missing cell, separate exchange and orbital-convergence checks, and validation on a finer mesh. The 12.267 meV/atom dRPA discrepancy warrants such a test, whereas the 0.016 meV/atom SOSEX discrepancy is already tiny on this criterion.
+Run from the repository root with the test and CUDA 12 dependencies installed. The molecular driver resumes completed species from `open_molecules.csv` in the current directory. Each rare-gas invocation writes one row, combined in the [published table](benchmarks/rare_gas.csv).
 
-The [Birch–Murnaghan fits](benchmarks/si_eos_fits.csv) use a cubic in $`V^{-2/3}`$ with $`V=a^3/4`$. For the last two rows we extrapolate each volume in $`1/N_k`$ before fitting. Energy errors are maximum absolute differences over the five volumes in meV/atom; shape error subtracts each series' value at 5.44 Å.
-
-| Mesh | $`a_0`$ uniform → weighted (Å) | $`B_0`$ uniform → weighted (GPa) | Absolute | Shape |
-|---|---:|---:|---:|---:|
-| 2³ | 5.58312 → 5.58343 | 91.929 → 91.598 | 1.153 | 0.349 |
-| 3³ | 5.49314 → 5.49326 | 97.938 → 97.488 | 0.372 | 0.512 |
-| 4³ | 5.47146 → 5.47071 | 98.410 → 98.421 | 0.640 | 0.382 |
-| 5³ | 5.46518 → 5.46296 | 98.159 → 98.572 | 1.017 | 0.741 |
-| 3³, 4³, 5³ | 5.45659 → 5.45435 | 98.479 → 100.092 | 1.245 | 0.855 |
-| 4³, 5³ | 5.45847 → 5.45473 | 97.893 → 99.562 | 1.578 | 1.119 |
-
-The half-sized fit reproduces the finite-mesh energy curves to 0.742 meV/atom after alignment. The three-mesh extrapolation shifts $`a_0`$ by −0.00224 Å and $`B_0`$ by +1.61 GPa. Use the smaller fit for surveying the minimum and retain a point-convergence check for curvature.
-
-## Reproduction
-
-Run from the repository root with the CUDA and test extras. Use separate output directories for different revisions.
-
-```sh
-mkdir baseline
-git archive 421b333 kisdf_rccd | tar -x -C baseline
-python -m benchmarks.paired Si 4 104
-python -m benchmarks.paired MgO 3 104 --weighted-fit
-python -m benchmarks.fft_reference Si 2 0
-python -m benchmarks.fft_reference Si 4 208
-python -m benchmarks.laplace Si 4 208 2 4 6 8
-python -m benchmarks.laplace BN 2 208 2 4 6 8 --precision fp32
-python -m kisdf_rccd.eos 5.44 5 6 0 0.01 25 --weighted-fit
-python -m pytest -q -ra
+```bash
+export OMP_NUM_THREADS=4 OPENBLAS_NUM_THREADS=2 MKL_NUM_THREADS=2
 ruff check
 ruff format --check
+python -m pytest -qs
+python -m benchmarks.open_molecules
+python -m benchmarks.open_crystal
+for n in 2 3
+do
+    python -m benchmarks.rare_gas Ne 35 --n "$n"
+    python -m benchmarks.rare_gas Ne 41 --n "$n"
+    python -m benchmarks.rare_gas Ar 25 --n "$n"
+    python -m benchmarks.rare_gas Ar 29 --n "$n"
+done
 ```
-
-All 61 CPU and CUDA tests passed on the V100 with zero skips, and both Ruff checks passed. Tests cover complex orbitals, exact real and inversion-even cases, the time-reversal counterexample, half-period weights, full and partial shells, both cutoff bounds, both precisions, several workspace budgets, FP64 cancellation protection, and the pre-cast FP32 precision guard.

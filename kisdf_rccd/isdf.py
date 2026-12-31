@@ -25,7 +25,7 @@ def shift(mesh, k, q):
 def band_energies(mf):
     """Keep PySCF's zero columns inert, including in quadrature scaling."""
     e = np.array(mf.mo_energy, copy=True)
-    present = np.any(np.asarray(mf.mo_coeff) != 0, axis=1)
+    present = np.any(np.asarray(mf.mo_coeff) != 0, axis=-2)
     if np.any(~present & (np.asarray(mf.mo_occ) != 0)):
         raise ValueError("Missing occupied orbitals")
     # PySCF pads linearly dependent k blocks with zero columns at 1e30 Ha.
@@ -40,6 +40,10 @@ def select(o, v, p, xp=np, *, energies=None, tol=1e-13):
     Every occupied k is paired with every virtual k'. Optional reciprocal
     gaps weight the Gram, i.e. the pair features carry the square root weight.
     """
+    return _pivots([_features(o, v, xp, energies)], p, xp, tol)
+
+
+def _features(o, v, xp, energies):
     ng = o.shape[1]
     x = o.transpose(1, 0, 2).reshape(ng, -1).conj()
     y = v.transpose(1, 0, 2).reshape(ng, -1)
@@ -65,6 +69,23 @@ def select(o, v, p, xp=np, *, energies=None, tol=1e-13):
             b = y @ (y[pivot].conj()[:, None] * right)
             return (a * b).sum(axis=1).real
 
+    return diag, column
+
+
+def _mean_gram(parts):
+    """Average freshly computed Grams in place, without copying a lone block."""
+    result = next(parts)
+    for part in parts:
+        result += part
+        result *= 0.5  # At most two spin channels.
+    return result
+
+
+def _pivots(features, p, xp, tol=1e-13):
+    # The concatenated transition Gram is a sum of like-spin Grams.
+    # Averaging keeps exactly the restricted scale for duplicated channels.
+    diag = _mean_gram(d for d, _ in features)
+    ng = len(diag)
     threshold = float(diag.max()) * tol
     factor = xp.empty((min(ng, p), ng), dtype=diag.dtype)
     ids = []
@@ -72,7 +93,7 @@ def select(o, v, p, xp=np, *, energies=None, tol=1e-13):
         pivot = int(diag.argmax())
         if diag[pivot] <= threshold:
             break
-        col = column(pivot)
+        col = _mean_gram(column(pivot) for _, column in features)
         if j:
             col -= factor[:j, pivot] @ factor[:j]
         factor[j] = col / xp.sqrt(diag[pivot])
@@ -93,6 +114,37 @@ def _interpolate(cross, ids, xp):
 
 def fit(o, v, ids, ka, xp, *, energies=None):
     """Fit o_k(r)* v_{k+q}(r), optionally minimizing sum |error|²/gap."""
+    return _interpolate(_cross(o, v, ids, ka, xp, energies), ids, xp)
+
+
+def _pairs(o, v, ka, rows):
+    a = o[:, rows].transpose(1, 0, 2).conj()
+    b = v[:, rows][ka].transpose(1, 0, 2)
+    return (a[:, :, :, None] * b[:, :, None, :]).reshape(len(a), -1)
+
+
+def _gaps(energies, ka, xp):
+    eo, ev = energies
+    gap = ev[ka, None, :] - eo[:, :, None]
+    if not xp.all(gap > 0):
+        raise ValueError("Positive excitation gaps required")
+    return gap.ravel()
+
+
+def _small_fit(active, ids, ka, xp, weighted):
+    # Avoid squaring the condition number of the joint features when the
+    # whole pair table fits in one slab. Match the Gram cutoff.
+    parts = []
+    for o, v, en in active:
+        part = _pairs(o, v, ka, slice(None))
+        if weighted:
+            part /= xp.sqrt(_gaps(en, ka, xp))
+        parts.append(part)
+    rows = xp.concatenate(parts, axis=1)
+    return rows @ xp.linalg.pinv(rows[ids], rcond=1e-6)
+
+
+def _cross(o, v, ids, ka, xp, energies):
     nk, ng = o.shape[:2]
     p = len(ids)
     if energies is None:
@@ -106,20 +158,11 @@ def fit(o, v, ids, ka, xp, *, energies=None):
 
         width = p
     else:
-        eo, ev = energies
-        gap = ev[ka, None, :] - eo[:, :, None]
-        if not xp.all(gap > 0):
-            raise ValueError("Positive excitation gaps required")
-
-        def pairs(rows):
-            a = o[:, rows].transpose(1, 0, 2).conj()
-            b = v[:, rows][ka].transpose(1, 0, 2)
-            return (a[:, :, :, None] * b[:, :, None, :]).reshape(len(a), -1)
-
-        right = pairs(ids).conj().T / gap.reshape(-1, 1)
+        gap = _gaps(energies, ka, xp)
+        right = _pairs(o, v, ka, ids).conj().T / gap[:, None]
 
         def gram(rows):
-            return pairs(rows) @ right
+            return _pairs(o, v, ka, rows) @ right
 
         width = o.shape[2] * v.shape[2]
 
@@ -128,7 +171,7 @@ def fit(o, v, ids, ka, xp, *, energies=None):
     for i in range(0, ng, step):
         batch = slice(i, i + step)
         cross[batch] = gram(batch)
-    return _interpolate(cross, ids, xp)
+    return cross
 
 
 def _fft_grams(mesh, o, v, ids, transfers, xp):
@@ -156,6 +199,8 @@ def _fft_grams(mesh, o, v, ids, transfers, xp):
 def project(cell, coords, z, q, xp):
     """V = Z^H v_q Z. The G=0 convention is PySCF FFTDF, exx=False."""
     ng, p = z.shape
+    if z.dtype.kind != "c":
+        z = z.astype(complex)
     z *= xp.exp(-1j * xp.asarray(coords @ q))[:, None]
     freq = xp.fft.fftn(z.T.reshape(p, *cell.mesh), axes=(1, 2, 3)).reshape(p, ng)
     coul = xp.asarray(tools.get_coulG(cell, q))
@@ -163,12 +208,41 @@ def project(cell, coords, z, q, xp):
 
 
 class Factors:
-    """All transfer kernels plus point values O[k,P,i] and X[k,P,a]."""
+    """Shared transfer kernels and orbital data, optionally in (alpha,beta) pairs.
 
-    def __init__(self, mesh, eo, ev, o, v, kernel, xp=np):
+    Restricted arrays have shapes O[k,P,i], X[k,P,a], eo[k,i], ev[k,a].
+    For explicit spins pass pairs of those arrays, with no padding between
+    spins. Channel views share the same kernel and use single-spin weights.
+    """
+
+    def __init__(self, mesh, eo, ev, o, v, kernel, xp=np, *, degeneracy=2):
         self.mesh, self.xp = mesh, xp
         self.eo, self.ev, self.o, self.v = eo, ev, o, v
         self.kernel = kernel
+        self.unrestricted = isinstance(o, tuple)
+        if self.unrestricted and len(o) != 2:
+            raise ValueError("Expected alpha and beta channels")
+        self.degeneracy = 1 if self.unrestricted else degeneracy
+
+    @property
+    def channels(self):
+        if not self.unrestricted:
+            return (self,)
+        return tuple(
+            Factors(self.mesh, *data, self.kernel, self.xp, degeneracy=1)
+            for data in zip(self.eo, self.ev, self.o, self.v, strict=True)
+        )
+
+    @property
+    def active(self):
+        channels = tuple(x for x in self.channels if x.o.shape[2] and x.v.shape[2])
+        if not channels:
+            raise ValueError("Empty occupied-virtual product space")
+        return channels
+
+    @property
+    def nph(self):
+        return sum(len(x.o) * x.o.shape[2] * x.v.shape[2] for x in self.active)
 
     @cached_property
     def vfft(self):
@@ -186,10 +260,21 @@ class Factors:
         cell = mf.cell
         if not np.allclose(cell.make_kpts(mesh), mf.kpts, rtol=0, atol=1e-9):
             raise ValueError("Expected an ordered Gamma-centered PySCF grid")
-        no = cell.nelectron // 2
         occ = np.asarray(mf.mo_occ)
-        if not (np.all(occ[:, :no] == 2) and np.all(occ[:, no:] == 0)):
-            raise ValueError("Need a gapped restricted determinant at every k")
+        unrestricted = occ.ndim == 3
+        if not unrestricted:
+            occ = occ[None]
+        mult = 1 if unrestricted else 2
+        counts = np.count_nonzero(occ[:, 0], axis=-1)
+        expected = np.arange(occ.shape[-1]) < counts[:, None, None]
+        if (
+            len(counts) * mult != 2
+            or mult * counts.sum() != cell.nelectron
+            or not np.array_equal(occ, np.broadcast_to(mult * expected, occ.shape))
+        ):
+            raise ValueError(
+                "Need integer, constant occupied bands per spin at every k"
+            )
         coords = cell.get_uniform_grids()
         k = np.arange(len(mf.kpts))
         negative = np.ravel_multi_index(
@@ -200,21 +285,33 @@ class Factors:
         # Keep the actual MO rotations at both k points.
         ao = cell.eval_gto("PBCGTOval", coords, kpts=np.asarray(mf.kpts)[transfers])
         basis = xp.asarray(np.asarray(ao))
-        coeff = xp.asarray(mf.mo_coeff)
-        mo = xp.empty((len(k), len(coords), coeff.shape[-1]), dtype=complex)
-        mo[transfers] = basis @ coeff[transfers]
+        coeff = xp.asarray(mf.mo_coeff).reshape(*occ.shape[:2], -1, occ.shape[-1])
+        e = xp.asarray(band_energies(mf)).reshape(occ.shape)
         other = np.flatnonzero(transfers < negative[transfers])
-        if len(other):
-            partners = negative[transfers[other]]
-            mo[partners] = basis[other].conj() @ coeff[partners]
+        partners = negative[transfers[other]]
+        data = []
+        for c, eps, no in zip(coeff, e, counts, strict=True):
+            mo = xp.empty((len(k), len(coords), coeff.shape[-1]), dtype=complex)
+            mo[transfers] = basis @ c[transfers]
+            if len(other):
+                mo[partners] = basis[other].conj() @ c[partners]
+            data.append((eps[:, :no], eps[:, no:], mo[:, :, :no], mo[:, :, no:]))
         del ao, basis
-        o, v = mo[:, :, :no], mo[:, :, no:]
-        e = xp.asarray(band_energies(mf))
-        energies = (e[:, :no], e[:, no:])
-        ids = select(o, v, p, xp, energies=energies if weighted else None)
-        kernel = xp.empty((len(mo), len(ids), len(ids)), dtype=mo.dtype)
+        active = [
+            (o, v, (eo, ev)) for eo, ev, o, v in data if o.shape[-1] and v.shape[-1]
+        ]
+        if not active:
+            raise ValueError("Empty occupied-virtual product space")
+        ids = _pivots(
+            [_features(o, v, xp, en if weighted else None) for o, v, en in active],
+            p,
+            xp,
+        )
+        kernel = xp.empty((len(k), len(ids), len(ids)), dtype=complex)
+        pair_bytes = sum(o.nbytes * v.shape[-1] for o, v, _ in active)
+        small = unrestricted and pair_bytes <= 64 << 20
         grams = None
-        if xp is not np and not weighted_fit:
+        if xp is not np and not weighted_fit and not small:
             free, _ = xp.cuda.runtime.memGetInfo()
             pool = xp.get_default_memory_pool()
             available = free + pool.free_bytes()
@@ -222,24 +319,27 @@ class Factors:
                 available = min(available, pool.get_limit() - pool.used_bytes())
             # Leave room for the slab FFTs, eigensolver and projection.
             cache_bytes = len(transfers) * len(coords) * len(ids) * mo.itemsize
-            if cache_bytes <= available // 4:
+            if len(active) * cache_bytes <= available // 4:
                 try:
-                    grams = _fft_grams(mesh, o, v, ids, transfers, xp)
+                    grams = _mean_gram(
+                        _fft_grams(mesh, o, v, ids, transfers, xp) for o, v, _ in active
+                    )
                 except xp.cuda.memory.OutOfMemoryError:
                     # Fragmentation can rule out a single contiguous cache.
                     pass
         qpts = cell.make_kpts(mesh, wrap_around=True)
         for j, i in enumerate(transfers):
             neg = negative[i]
-            if grams is None:
-                z = fit(
-                    o,
-                    v,
-                    ids,
-                    shift(mesh, k, i),
-                    xp,
-                    energies=energies if weighted_fit else None,
+            if small:
+                z = _small_fit(active, ids, shift(mesh, k, i), xp, weighted_fit)
+            elif grams is None:
+                ka = shift(mesh, k, i)
+                cross = _mean_gram(
+                    _cross(o, v, ids, ka, xp, en if weighted_fit else None)
+                    for o, v, en in active
                 )
+                z = _interpolate(cross, ids, xp)
+                del cross
             else:
                 z = _interpolate(grams[j], ids, xp)
             u = project(cell, coords, z, qpts[i], xp)
@@ -247,25 +347,33 @@ class Factors:
             if neg != i:
                 kernel[neg] = u.conj()
             del z
-        return cls(mesh, e[:, :no], e[:, no:], o[:, ids], v[:, ids], kernel, xp)
+        selected = [(eo, ev, o[:, ids], v[:, ids]) for eo, ev, o, v in data]
+        args = tuple(zip(*selected, strict=True)) if unrestricted else selected[0]
+        return cls(mesh, *args, kernel, xp)
 
     def fft(self, x, inverse=False):
         f = self.xp.fft.ifftn if inverse else self.xp.fft.fftn
         return f(x.reshape(*self.mesh, *x.shape[1:]), axes=(0, 1, 2)).reshape(x.shape)
 
-    def transitions(self, q, root=None):
-        """Return gap and U with B=(2/Nk) rho^H V rho = U U^H."""
+    def density(self, q):
+        """Unweighted gap and transition rows R, ordered by (spin,k,i,a)."""
         xp = self.xp
-        ka = self.diff[:, self.diff[0, q]]
+        if self.unrestricted:
+            gaps, rows = zip(*(x.density(q) for x in self.active), strict=True)
+            return xp.concatenate(gaps), xp.concatenate(rows)
+        ka = shift(self.mesh, np.arange(len(self.o)), q)
         gap = (self.ev[ka, None, :] - self.eo[:, :, None]).ravel()
         if not xp.all(xp.isfinite(gap) & (gap > 0)):
             raise ValueError("Positive finite excitation gaps required")
         rho = self.o[:, :, :, None] * self.v[ka, :, None, :].conj()
+        return gap, rho.transpose(0, 2, 3, 1).reshape(len(gap), -1)
+
+    def transitions(self, q, root=None):
+        """Return gap and U with B=(degeneracy/Nk) R V R^H = U U^H."""
+        gap, rho = self.density(q)
         if root is None:
             root = self.root(q)
-        return gap, rho.transpose(0, 2, 3, 1).reshape(len(gap), -1) @ (
-            root * np.sqrt(2 / len(ka))
-        )
+        return gap, rho @ (root * np.sqrt(self.degeneracy / len(self.kernel)))
 
     def root(self, q):
         w, c = self.xp.linalg.eigh(self.kernel[q])
@@ -277,6 +385,8 @@ class Factors:
         For x in [s/sqrt(2),s*sqrt(2)], expand 1/(x+y-iw) geometrically.
         The ratio has modulus <= 0.172 for every virtual energy and frequency.
         """
+        if self.unrestricted:
+            return sum(x.polarizability(q, omega) for x in self.active)
         xp = self.xp
         ka = self.diff[:, self.diff[0, q]]
         v = self.v[ka]
@@ -285,7 +395,9 @@ class Factors:
         if x.min() <= 0:
             raise ValueError("Positive indirect gap required")
         lo = float(x.min())
-        chi = xp.zeros_like(self.kernel[q])
+        chi = xp.zeros_like(
+            self.kernel[q], dtype=xp.result_type(self.kernel, self.o, self.v)
+        )
         for j in range(int(np.floor(np.log2(float(x.max()) / lo))) + 1):
             lower = lo * 2**j
             s = lower * np.sqrt(2)
@@ -298,7 +410,7 @@ class Factors:
                 chi += (occ * vir).sum(axis=0)
                 a *= rx
                 b *= rz
-        return (-4 / len(ka)) * hermitian(chi)
+        return (-2 * self.degeneracy / len(ka)) * hermitian(chi)
 
     def compressed(self, q, nw=32, *, separate=None):
         """Return logdet energy, amplitude-contracted energy and low-rank F."""
@@ -307,7 +419,7 @@ class Factors:
         c = self.root(q)
         d, u = self.transitions(q, c)
         if separate is None:
-            separate = self.eo.shape[1] * self.ev.shape[1] > u.shape[1]
+            separate = self.nph > len(self.kernel) * u.shape[1]
         response = None
         if separate:
 
@@ -319,6 +431,14 @@ class Factors:
 
     def sosex(self, q, f, batch=2, *, legacy=False):
         """-Tr(K T)/2 for T=-F F^H. Convolve V[-k-l-q] against C[l,s,r]."""
+        if self.unrestricted:
+            start, total = 0, 0.0
+            for x in self.active:
+                stop = start + x.nph
+                x.vfft = self.vfft
+                total += x.sosex(q, f[start:stop], batch, legacy=legacy)
+                start = stop
+            return total
         xp = self.xp
         nk, _p, no = self.o.shape
         ka = self.diff[:, self.diff[0, q]]
@@ -342,10 +462,23 @@ class Factors:
     def dense_exchange(self, q):
         """Dense baseline only. Explicit (bar b i | a bar j) / Nk."""
         xp = self.xp
+        if self.unrestricted:
+            k = xp.zeros(
+                (self.nph, self.nph),
+                dtype=xp.result_type(self.kernel, *self.o, *self.v),
+            )
+            start = 0
+            for x in self.active:
+                stop = start + x.nph
+                k[start:stop, start:stop] = x.dense_exchange(q)
+                start = stop
+            return k
         nk, p, no = self.o.shape
         nv = self.v.shape[-1]
         ka = self.diff[:, self.diff[0, q]]
-        k = xp.empty((nk, no, nv, nk, no, nv), dtype=self.o.dtype)
+        k = xp.empty(
+            (nk, no, nv, nk, no, nv), dtype=xp.result_type(self.kernel, self.o, self.v)
+        )
         for i, ai in enumerate(ka):
             d = self.diff[self.diff[0, ai]]
             left = self.o[i, :, :, None] * self.v[ka, :, None, :]

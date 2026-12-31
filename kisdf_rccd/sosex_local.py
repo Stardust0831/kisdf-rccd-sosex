@@ -47,6 +47,10 @@ def exchange(factors, cores, taus, *, radius, batch=None):
     With L retained displacements, the contraction visits L^3 triples in
     groups of at most batch. Use the full-mesh limit only for small tests.
     """
+    if factors.unrestricted:
+        return sum(
+            exchange(x, cores, taus, radius=radius, batch=batch) for x in factors.active
+        )
     radius = index(radius)
     if radius < 0:
         raise ValueError("radius must be nonnegative")

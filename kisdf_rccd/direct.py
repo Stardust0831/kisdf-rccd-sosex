@@ -1,7 +1,7 @@
-"""Spin-summed direct ring CCD on one Hermitian transition block.
+"""Direct ring CCD on one Hermitian transition block.
 
-Include 2 / Nk in B and 1 / Nk in the exchange integrals K. The caller
-averages the energies over q. No frequency grid is used here.
+Include 2 / Nk in restricted B or 1 / Nk in explicit-spin B. In both
+cases K contains 1 / Nk and connects only like spins. Average over q.
 """
 
 from math import fsum
@@ -14,10 +14,12 @@ def hermitian(a):
     return (a + a.conj().T) * 0.5
 
 
-def closed(gap, b, xp=np):
+def closed(gap, b, xp=np, *, refine=False):
     """Stabilizing Cayley solution, even when sqrt(W) is close to Delta."""
     if not xp.all(xp.isfinite(gap) & (gap > 0)):
         raise ValueError("Positive finite excitation gaps required")
+    if not len(gap):
+        return xp.zeros_like(b)
     d = xp.sqrt(gap)
     f = (2 * d[:, None] * b) * d
     w = f.copy()
@@ -28,7 +30,20 @@ def closed(gap, b, xp=np):
     # R=sqrt(W), D=R-Delta. Solve R D + D Delta = F in the mixed basis.
     diff = u @ ((u.conj().T @ f) / (xp.sqrt(lam)[:, None] + gap))
     h = hermitian(diff / d[:, None] / d)  # Z - I
-    return hermitian(xp.linalg.solve(2 * xp.eye(len(d)) + h, -h))
+    eye = xp.eye(len(d))
+    t = hermitian(xp.linalg.solve(2 * eye + h, -h))
+    if refine:
+        # One Newton step for ill-conditioned blocks. L = Delta + (I+T) B
+        # has right eigenvectors V=(I+T) Delta^-1/2 U. In that basis the
+        # linearized equation L X + X L^H = -residual is elementwise.
+        m = eye + t
+        v = m @ (u / d[:, None])
+        r = (gap[:, None] + gap) * t + m @ b @ m
+        y = xp.linalg.solve(v, r)
+        y = xp.linalg.solve(v, y.conj().T)
+        w = xp.sqrt(lam)
+        t = hermitian(t - v @ (y / (w[:, None] + w)) @ v.conj().T)
+    return t
 
 
 def energies(t, b, k, xp=np):
@@ -72,14 +87,53 @@ def casida(gap, b, *, raw=False):
     return -np.vdot(shift, shift).real
 
 
+def spin_components(t, b, k, nalpha, xp=np):
+    """Return SS and OS contributions to dRPA + SOSEX for explicit spins.
+
+    nalpha is the number of alpha transitions. With T=-B/(Delta_i+Delta_j)
+    and canonical UHF orbitals these are the UMP2 correlation components.
+    """
+    aa, bb = slice(nalpha), slice(nalpha, None)
+    same = sum(sum(energies(t[s, s], b[s, s], k[s, s], xp)) for s in (aa, bb))
+    opposite = xp.vdot(b[aa, bb], t[aa, bb]).real
+    return same, opposite
+
+
 def molecular(mf):
-    """Real restricted orbitals. Return Delta, B and (ib|ja)."""
+    """Return Delta, B, K for real RHF/RKS or UHF/UKS orbitals.
+
+    Unrestricted transitions are ordered (spin, i, a) with alpha first.
+    Both spins screen each other, even when evaluating like-spin exchange.
+    """
     from pyscf import ao2mo
 
-    o, v = mf.mo_coeff[:, mf.mo_occ == 2], mf.mo_coeff[:, mf.mo_occ == 0]
-    no, nv = o.shape[1], v.shape[1]
-    eps = mf.mo_energy
-    gap = (eps[mf.mo_occ == 0] - eps[mf.mo_occ == 2, None]).ravel()
-    j = ao2mo.general(mf.mol, (o, v, o, v), compact=False)
-    k = j.reshape(no, nv, no, nv).transpose(0, 3, 2, 1).reshape(j.shape)
-    return gap, 2 * j, k
+    occ = np.atleast_2d(mf.mo_occ)
+    mult = 2 if len(occ) == 1 else 1
+    if len(occ) > 2 or not np.all((occ == mult) | (occ == 0)):
+        raise ValueError("Expected integer RHF/RKS or UHF/UKS occupations")
+    coeff = np.asarray(mf.mo_coeff).reshape(len(occ), -1, occ.shape[1])
+    gaps, pairs = [], []
+    for c, e, n in zip(coeff, np.atleast_2d(mf.mo_energy), occ, strict=True):
+        o, v = c[:, n == mult], c[:, n == 0]
+        gaps.append((e[n == 0] - e[n == mult, None]).ravel())
+        pairs.append((o, v))
+    gap = np.concatenate(gaps)
+    b = np.empty((len(gap), len(gap)))
+    k = np.zeros_like(b)
+    offsets = np.cumsum([0, *map(len, gaps)])
+    for i, (o, v) in enumerate(pairs):
+        row = slice(offsets[i], offsets[i + 1])
+        for j in range(i + 1):
+            if not gaps[i].size or not gaps[j].size:
+                continue
+            col = slice(offsets[j], offsets[j + 1])
+            eri = ao2mo.general(mf.mol, (o, v, *pairs[j]), compact=False)
+            b[row, col] = mult * eri
+            if i != j:
+                b[col, row] = eri.T
+            else:
+                no, nv = o.shape[1], v.shape[1]
+                k[row, row] = (
+                    eri.reshape(no, nv, no, nv).transpose(0, 3, 2, 1).reshape(eri.shape)
+                )
+    return gap, b, k

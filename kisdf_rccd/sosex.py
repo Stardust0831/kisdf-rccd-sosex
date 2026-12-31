@@ -8,7 +8,9 @@ the exchange integrand is
     * V(-k-l-q)[P,S].conj() Z(q)[t,I,u,J].
 
 Here V=2*kernel/Nk. Sum over k,l,q and all indices, take the real part and
-multiply by -1/(4 Nk). Only the first O line is optionally truncated.
+multiply by -1/(4 Nk). For explicit spins this same coefficient applies
+to each like-spin block of the shared core. No mixed-spin propagators
+occur in exchange. Only the first O line is optionally truncated.
 """
 
 from concurrent.futures import ThreadPoolExecutor
@@ -347,6 +349,30 @@ def _fp32_scale(occ, vir, kernel, cores, xp):
     return float(factor * (rms(occ) * rms(vir)) ** 2 * rms(kernel) * rms(cores))
 
 
+@dataclass
+class SpinExchange:
+    """Independent same-spin contractions of the joint screened amplitude."""
+
+    channels: tuple[Exchange, ...]
+
+    @property
+    def fft_precision(self):
+        return self.channels[0].fft_precision
+
+    @property
+    def pairable(self):
+        return all(x.pairable for x in self.channels)
+
+    def bounds(self):
+        return sum(x.bounds() for x in self.channels)
+
+    def shells(self, radius=None, block=None, *, workers=1, workspace_bytes=None):
+        return sum(
+            x.shells(radius, block, workers=workers, workspace_bytes=workspace_bytes)
+            for x in self.channels
+        )
+
+
 def prepare(factors, cores, taus, *, bounds=False, fft_precision="fp64"):
     """Transform all momenta once, optionally preparing a cutoff error bound.
 
@@ -359,11 +385,11 @@ def prepare(factors, cores, taus, *, bounds=False, fft_precision="fp64"):
     """
     if fft_precision not in ("fp64", "fp32"):
         raise ValueError("Expected fft_precision of fp64 or fp32")
-    o, weights, occ, vir, kernel, cores, mesh = _lines(factors, cores, taus)
-    n = len(o)
+    channels = factors.active
+    lines = [_lines(x, cores, taus) for x in channels]
     xp = factors.xp
     if fft_precision == "fp32":
-        scale = _fp32_scale(occ, vir, kernel, cores, xp)
+        scale = sum(_fp32_scale(*line[2:6], xp) for line in lines)
         if not np.isfinite(scale) or scale > 1e-4:
             warn(
                 f"SOSEX FP32 cancellation risk (RMS indicator {scale:.3g} Ha/cell). "
@@ -373,15 +399,31 @@ def prepare(factors, cores, taus, *, bounds=False, fft_precision="fp64"):
             )
             fft_precision = "fp64"
     fft = _fft(xp)
+    _, _, _, _, kernel, cores, mesh = lines[0]
+
+    def work(x):
+        return x.astype(xp.complex64) if fft_precision == "fp32" else x
+
+    kernel_hat = work(_transform(kernel.conj(), mesh, fft))
+    core_hat = work(_transform(cores, mesh, fft))
+    exchanges = tuple(
+        _prepare_channel(x, line, taus, bounds, work, kernel_hat, core_hat)
+        for x, line in zip(channels, lines, strict=True)
+    )
+    return SpinExchange(exchanges) if factors.unrestricted else exchanges[0]
+
+
+def _prepare_channel(factors, line, taus, bounds, work, kernel_hat, core_hat):
+    o, weights, occ, vir, kernel, cores, mesh = line
+    n = len(o)
+    xp = factors.xp
+    fft = _fft(xp)
     pairable = _pairable(mesh, xp, occ, vir, kernel, cores)
     error_weight = None
     if bounds == "gram":
         error_weight = _gram_weight(factors, _times(taus), occ, vir, kernel, cores)
     elif bounds:
         error_weight = _error_weight(occ, vir, kernel, cores, xp)
-
-    def work(x):
-        return x.astype(xp.complex64) if fft_precision == "fp32" else x
 
     # Average only orbital propagators. The sums over x and q are unscaled.
     return Exchange(
@@ -390,8 +432,8 @@ def prepare(factors, cores, taus, *, bounds=False, fft_precision="fp64"):
         weights,
         _transform(occ, mesh, fft) / n,
         work(_transform(vir, mesh, fft) / n),
-        work(_transform(kernel.conj(), mesh, fft)),
-        work(_transform(cores, mesh, fft)),
+        kernel_hat,
+        core_hat,
         error_weight,
         xp,
         pairable,

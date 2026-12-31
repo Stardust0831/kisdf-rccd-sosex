@@ -63,10 +63,11 @@ def _times(taus):
 
 def shared_taus(factors, m):
     """Heuristic shared nodes from the extrema of all excitation gaps."""
-    _, _, eo, ev, _ = _inputs(factors)
+    inputs = [_inputs(x) for x in factors.active]
     if m < 1:
         raise ValueError("At least one time node required")
-    gap, width = ev.min() - eo.max(), ev.max() - eo.min()
+    gap = min(ev.min() - eo.max() for _, _, eo, ev, _ in inputs)
+    width = max(ev.max() - eo.min() for _, _, eo, ev, _ in inputs)
     return np.r_[0.0, np.geomspace(2 / float(width), 4 / float(gap), m - 1)]
 
 
@@ -89,21 +90,31 @@ def _moments(o, v, eo, ev, mesh, s, order, xp):
     out = xp.empty((order + 1, n, p, p), complex)
     for j in range(order + 1):
         spec = sum(comb(j, a) * occ[a] * vir[j - a] for a in range(j + 1))
-        # The inverse FFT returns a sum over k. The weight 2/Nk is in U.
+        # The inverse FFT returns a sum over k. The spin/mesh weight is in U.
         h = fft.ifftn(spec, axes=axes).reshape(n, p, p)
         out[j] = (h + h.conj().swapaxes(1, 2)) * 0.5
     return out
+
+
+def _combined_moments(inputs, s, order, xp):
+    h = _moments(*inputs[0], s, order, xp)
+    for data in inputs[1:]:
+        h += _moments(*data, s, order, xp)
+    return h
 
 
 def moments(factors, s, order=1):
     """R^H Delta^j exp(-s Delta) R for every transfer, indexed by j,q,I,J."""
     if order not in (0, 1, 2) or not np.isfinite(s) or s < 0:
         raise ValueError("Expected nonnegative time and order 0, 1 or 2")
-    return _moments(*_inputs(factors), s, order, factors.xp)
+    return _combined_moments([_inputs(x) for x in factors.active], s, order, factors.xp)
 
 
 def _row(factors, taus, q, index):
     xp = factors.xp
+    if factors.unrestricted:
+        spin, *index = index
+        factors = factors.channels[spin]
     k, i, a = index
     ka = shift(factors.mesh, k, q)
     rho = factors.o[k, :, i] * factors.v[ka, :, a].conj()
@@ -114,7 +125,7 @@ def _row(factors, taus, q, index):
 def core_element(factors, cores, taus, q, left, right):
     """Read a single T element from saved cores, touching only transfer q.
 
-    Each transition is a (flat k index, occupied, virtual) triple.
+    Use (k,i,a) for restricted or (spin,k,i,a) for explicit spins (0 or 1).
     """
     taus = _times(taus)
     a, b = (_row(factors, taus, q, index) for index in (left, right))
@@ -143,19 +154,17 @@ class Block:
         return hermitian(self.transform @ self.tbar @ self.transform.conj().T)
 
     def element(self, factors, left, right):
-        """Evaluate one amplitude for two (flat k index, occupied, virtual) triples."""
+        """Evaluate one amplitude, using the indices of core_element."""
 
         a = _row(factors, self.taus, self.q, left) @ self.transform
         b = _row(factors, self.taus, self.q, right) @ self.transform
         return a @ self.tbar @ b.conj()
 
     def basis(self, factors):
-        """Expand Q for this q only, in (k,i,a) order."""
+        """Expand Q for this q only, in (spin,k,i,a) order."""
         xp = factors.xp
-        n, p, _ = factors.o.shape
-        ka = shift(factors.mesh, np.arange(n), self.q)
-        d = (factors.ev[ka, None, :] - factors.eo[:, :, None]).ravel()
-        rho = xp.einsum("kpi,kpa->kiap", factors.o, factors.v[ka].conj()).reshape(-1, p)
+        d, rho = factors.density(self.q)
+        p = rho.shape[1]
         result = xp.zeros((len(d), self.rank), complex)
         for j, s in enumerate(self.taus):
             result += xp.exp(-s * d)[:, None] * (
@@ -252,9 +261,9 @@ def iter_solve(factors, taus, s_tol=1e-10, diagnostics=False):
     residual, with cancellation near zero.
     """
     xp = factors.xp
-    inputs = _inputs(factors)
-    o, v, *_ = inputs
-    n, p, no = o.shape
+    inputs = [_inputs(x) for x in factors.active]
+    n, p, _ = inputs[0][0].shape
+    nph = factors.nph
     taus = _times(taus)
     if not 0 < s_tol < 1:
         raise ValueError("Expected 0 < s_tol < 1")
@@ -271,7 +280,7 @@ def iter_solve(factors, taus, s_tol=1e-10, diagnostics=False):
     i, j = xp.triu_indices(p)
     stored = {}
     for s in times:
-        h = _moments(*inputs, s, order, xp)
+        h = _combined_moments(inputs, s, order, xp)
         stored[s] = xp.ascontiguousarray(h[:, :, i, j].transpose(1, 0, 2))
         del h
     # Estimate the absolute roundoff scale across transfers at the least
@@ -284,15 +293,13 @@ def iter_solve(factors, taus, s_tol=1e-10, diagnostics=False):
             a[:, i, j] = packed[q]
             a[:, j, i] = packed[q].conj()
             table[s] = a
-        c = factors.root(q) * np.sqrt(2 / n)
-        yield _block(
-            q, taus, c, table, n * no * v.shape[2], s_tol, noise, diagnostics, xp
-        )
+        c = factors.root(q) * np.sqrt(factors.degeneracy / n)
+        yield _block(q, taus, c, table, nph, s_tol, noise, diagnostics, xp)
 
 
 def solve_cores(factors, taus, s_tol=1e-10):
     """Return Z[q,t,I,u,J] with just one momentum axis for SOSEX or storage."""
-    n, p, _ = factors.o.shape
+    n, p, _ = factors.kernel.shape
     taus = _times(taus)
     m = len(taus)
     z = factors.xp.empty((n, m, p, m, p), complex)

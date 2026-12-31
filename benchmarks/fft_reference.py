@@ -1,4 +1,4 @@
-"""Full-grid FFTDF on a 2x2x2 mesh and dense solves for fixed fitted interactions."""
+"""Full-grid FFTDF and dense solves for fixed fitted interactions."""
 
 import argparse
 from pathlib import Path
@@ -15,12 +15,11 @@ from kisdf_rccd.systems import orbitals
 from .cuda_galerkin import save
 
 
-def fftdf(mf):
-    """Use every grid point. Here -k=k modulo a reciprocal vector."""
+def fftdf(mf, mesh=(2, 2, 2)):
+    """Use every grid point, preserving the actual orbital gauge at -k."""
     cell = mf.cell
-    mesh = (2,) * 3
     if not np.allclose(cell.make_kpts(mesh), mf.kpts):
-        raise ValueError("Expected a 2x2x2 ordered mesh")
+        raise ValueError("Expected an ordered Gamma-centered mesh")
     coords = cell.get_uniform_grids()
     ao = cp.asarray(np.asarray(cell.eval_gto("PBCGTOval", coords, kpts=mf.kpts)))
     eps = cp.asarray(band_energies(mf))
@@ -30,22 +29,26 @@ def fftdf(mf):
     nv = nb - no
     qpts = cell.make_kpts(mesh, wrap_around=True)
     diff = differences(mesh)
+    neg = diff[0]
+    plus = diff[:, neg]
     o = mo[:, :, :no].conj()
     v = mo[:, :, no:]
 
     def coulomb(q, virtual):
-        pairs = o[:, :, :, None] * virtual[diff[q], :, None, :]
+        pairs = o[:, :, :, None] * virtual[plus[q], :, None, :]
         z = pairs.transpose(1, 0, 2, 3).reshape(ng, -1)
         return project(cell, coords, z, qpts[q], cp) / nk
 
     # Cross pairs (i,bar b) carry the conjugated virtual at l+q.
-    cross = cp.stack([coulomb(q, v.conj()) for q in range(nk)])
+    reverse = v[neg].conj()
+    cross = cp.stack([coulomb(q, reverse) for q in range(nk)])
     cross = cross.reshape(nk, nk, no, nv, nk, no, nv)
     i, j = np.indices((nk, nk))
     for q in range(nk):
-        gap = (eps[diff[q], None, no:] - eps[:, :no, None]).ravel()
+        gap = (eps[plus[q], None, no:] - eps[:, :no, None]).ravel()
         b = 2 * coulomb(q, v)
-        k = cross[diff[diff[q]], i, :, :, j, :, :]
+        # Transfer from i to -(j+q), equal to that from j to -(i+q).
+        k = cross[diff[neg[plus[q]]], i, :, :, j, :, :]
         k = k.transpose(0, 2, 5, 1, 4, 3).reshape(b.shape)
         yield gap, b, k
 
