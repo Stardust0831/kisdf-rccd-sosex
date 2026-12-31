@@ -153,7 +153,9 @@ print(sosex.prepare(x, cores, taus, bounds="gram").shells().cumsum())
 [SOSEX](kisdf_rccd/sosex.py) 已对 $`q`$ 取平均。将一条占据态传播子按晶格位移展开后，每个位移上交换动量 $`x=-k-l-q`$ 与 $`q`$ 的求和分成两组 FFT。默认保留全部位移，结果与**同一组振幅**的显式交换收缩一致。指定 `radius` 时，按最短周期晶格坐标的最大范数截断。可用逐壳累积能量检查收敛性。`prepare(...)` 与 `exchange(...)` 另提供两项可选控制：
 
 - **更紧致的 Gram 收缩截断上界（`bounds="gram"`）**：先通过 $`M_0(q, \tau_u + \tau_v)`$ 收缩右侧一条跃迁线再取范数，避免旧版逐元素绝对值求和（`bounds=True`）丢失相消。在 $`2^3\text{–}4^3`$ 硅算例上，`bounds="gram"` 将保守截断上界收紧 **30×–2,800×**，并把 $`2^3`$ SZV 独立核 CPU/GPU 漂移从 `4.12e-6` 降至 `4.01e-9 Ha/cell`，且完全不改变振幅、秩与壳层能量。
-- **单精度内层 FFT 工作数组（`fft_precision="fp32"`）**：保持 `moments`、核心求解与矩阵乘法全部为 FP64（dRPA 零误差、高秩正交化绝对稳定），仅将带宽受限的 SOSEX 内层 3D FFT 工作数组降为 `complex64`。在 Tesla V100 上可为 $`3^3\text{–}5^3`$ 硅/DZVP 带来 **1.09×–1.56×** 端到端拟合后提速，且 SOSEX 误差 `<= 0.0146 meV/atom`。默认保持 `"fp64"`。
+- **单精度内层 FFT（`fft_precision="fp32"`）** 仅将内层逐点积与 FFT 改用 complex64，矩、核心求解与矩阵乘法保持 FP64。每种材料都应与默认的 `"fp64"` 对照。MgO 壳层之间的抵消很强，2³ 网格上 FP32 已不可靠。
+
+CUDA 会把多个位移合成一批。可在 `exchange` 或 `Exchange.shells` 中用 `workspace_bytes` 设置临时显存目标，默认至多 2 GiB，至少容纳一个点和一个位移。输入与 FFT 计划缓存另计。动量张量全实或都为偶函数时可合并相反位移，仅有时间反演对称性还不够。[配对耗时、材料验证和时间节点收敛结果](REPORT.md)列出了适用范围。
 
 | ISDF 拟合后的步骤 | 固定单胞、插值点数和时间网格时的开销 |
 |---|---|
@@ -165,7 +167,7 @@ print(sosex.prepare(x, cores, taus, bounds="gram").shells().cumsum())
 
 #### Tesla V100 CUDA 实测基准（`convolution` + `sosex`，拟合后阶段）
 
-传入 CuPy 版 `Factors`（`xp=cupy`）即可将全转移 FFT 矩、投影 Riccati 求解与分块 SOSEX 收缩全程留在 GPU 上执行。以下为单张 16 GiB Tesla V100 对比 8 核 CPU（默认 `s_tol=1e-10`，详见[完整报告](REPORT.md)）在硅原胞（PBE/GTH-PBE，21³ 网格，固定无权 ISDF 拟合）上的实测结果：
+传入 CuPy 版 `Factors`（`xp=cupy`）即可将全转移 FFT 矩、投影 Riccati 求解与分块 SOSEX 收缩全程留在 GPU 上执行。以下为 `421b333` 版本在单张 16 GiB Tesla V100 对比 8 核 CPU（默认 `s_tol=1e-10`，详见[完整报告](https://github.com/Stardust0831/kisdf-rccd-sosex/blob/421b333/REPORT.md)）在硅原胞（PBE/GTH-PBE，21³ 网格，固定无权 ISDF 拟合）上的实测结果：
 
 | 基组 | $`k`$ 网格 | $`P`$ | 节点数 | 截断半径 | CPU (s) | V100 FP64 (s) | CPU/GPU | V100 `fft_precision="fp32"` (s) | `FFT32` 相对 FP64 | `FFT32` SOSEX 误差 (meV/atom) |
 |---|---|---:|---:|---|---:|---:|---:|---:|---:|---:|
@@ -176,7 +178,7 @@ print(sosex.prepare(x, cores, taus, bounds="gram").shells().cumsum())
 | GTH-DZVP | 5³ | 48 | 2 | Full | 65.233 | 5.193 | **12.56×** | 3.714 | **1.42×** | 1.7e−4 |
 | GTH-DZVP | 5³ | 104 | 2 | Full | — | 50.396 | — | 32.266 | **1.56×** | 1.3e−5 |
 
-- **为何实测后刻意不把 FP16 Tensor Core 纳入主库**：我们在同款 V100 上实测了带动态缩放的 FP16 Tensor Core（`CUBLAS_COMPUTE_32F`，单切片与双切片）并通过运行时跟踪与 SASS 反汇编实锤触发 `HMMA.884.F32.F32`。尽管大稠密复数方阵在 `4096×4096` 可达 **9.41×**（`56.1 TFLOP/s`，盈亏平衡点 `576×576`），但在全部五组硅实测上端到端均**变慢**（单切片 `0.80×–0.93×`，双切片 `0.67×–0.82×`）。根因在于：(1) SOSEX 内层 3D FFT 占总耗时的 **49.6%–72.0%**，而 GEMM 仅占 **9.8%–20.7%**；(2) SOSEX 矩阵乘输出宽度仅为 $`N=N_{\mathrm{occ}}=4`$（约 `2 FLOP/byte`，带宽受限）。此外，高秩工况（`3³ / P=320`）下任何低精度 `moments`（含 FP32 与双切片 TC）都会在 $`1/\sqrt{\lambda}`$ 正交化后出现负投影能隙。因此主库保留全 FP64 默认值，仅提供直击真正热区的轻量选项 `fft_precision="fp32"`（[完整实证见 REPORT.md](REPORT.md)）。
+- **为何实测后刻意不把 FP16 Tensor Core 纳入主库**：我们在同款 V100 上实测了带动态缩放的 FP16 Tensor Core（`CUBLAS_COMPUTE_32F`，单切片与双切片）并通过运行时跟踪与 SASS 反汇编实锤触发 `HMMA.884.F32.F32`。尽管大稠密复数方阵在 `4096×4096` 可达 **9.41×**（`56.1 TFLOP/s`，盈亏平衡点 `576×576`），但在全部五组硅实测上端到端均**变慢**（单切片 `0.80×–0.93×`，双切片 `0.67×–0.82×`）。根因在于：(1) SOSEX 内层 3D FFT 占总耗时的 **49.6%–72.0%**，而 GEMM 仅占 **9.8%–20.7%**；(2) SOSEX 矩阵乘输出宽度仅为 $`N=N_{\mathrm{occ}}=4`$（约 `2 FLOP/byte`，带宽受限）。此外，高秩工况（`3³ / P=320`）下任何低精度 `moments`（含 FP32 与双切片 TC）都会在 $`1/\sqrt{\lambda}`$ 正交化后出现负投影能隙。因此主库保留全 FP64 默认值，仅提供直击真正热区的轻量选项 `fft_precision="fp32"`（[完整实证见 REPORT.md](https://github.com/Stardust0831/kisdf-rccd-sosex/blob/421b333/REPORT.md)）。
 - **精度与极小体系**：在默认 FP64 参数下，CPU 与 V100 的 dRPA 差异 `<= 2.05e-15 Ha/cell`、全量 SOSEX 差异 `<= 6.89e-15 Ha/cell`、各壳层差异 `<= 6.79e-13 Ha/cell`；独立核评估截断上界时建议使用 `bounds="gram"`。在极小的 2 点双带模型（`<= 4×4`）上启动开销占主导，CPU 更快（`0.06×–0.11×`）。
 
 ## 数值精度校验
