@@ -21,14 +21,14 @@ def _size(mesh, radius):
     return tuple(min(n, 2 * radius + 1) for n in mesh)
 
 
-def _partial(a, mesh, radius):
+def _partial(a, mesh, radius, xp):
     """Unnormalized separable DFT on a wrapped box of target displacements."""
     y = a.reshape(*mesh, *a.shape[1:])
     for n, h in zip(mesh, _size(mesh, radius), strict=True):
-        freq = _signed(np.arange(h), h)
-        phases = np.exp((-2j * np.pi / n) * np.outer(np.arange(n), freq))
-        y = np.tensordot(y, phases, axes=(0, 0))
-    return np.moveaxis(y.reshape(*a.shape[1:], -1), -1, 0)
+        freq = _signed(xp.arange(h), h)
+        phases = xp.exp((-2j * np.pi / n) * xp.outer(xp.arange(n), freq))
+        y = xp.tensordot(y, phases, axes=(0, 0))
+    return xp.moveaxis(y.reshape(*a.shape[1:], -1), -1, 0)
 
 
 def _where(r, mesh, radius):
@@ -50,16 +50,17 @@ def exchange(factors, cores, taus, *, radius, batch=None):
     radius = index(radius)
     if radius < 0:
         raise ValueError("radius must be nonnegative")
+    xp = factors.xp
     _, _, occ, vir, kernel, cores, mesh = _lines(factors, cores, taus)
     n, m, p, _ = occ.shape
     if batch is None:
         batch = max(1, min(8192, (8 << 20) // (p**3 * 16)))
     if batch < 1:
         raise ValueError("batch must be positive")
-    a = _partial(occ, mesh, radius) / n
-    b = _partial(vir, mesh, 3 * radius) / n
-    g = _partial(kernel.conj(), mesh, 2 * radius)
-    z = _partial(cores, mesh, 2 * radius)
+    a = _partial(occ, mesh, radius, xp) / n
+    b = _partial(vir, mesh, 3 * radius, xp) / n
+    g = _partial(kernel.conj(), mesh, 2 * radius, xp)
+    z = _partial(cores, mesh, 2 * radius, xp)
     size = _size(mesh, radius)
     grid = _signed(np.indices(size).reshape(len(mesh), -1), np.asarray(size)[:, None])
     length = prod(size)
@@ -73,6 +74,7 @@ def exchange(factors, cores, taus, *, radius, batch=None):
         iz = _where(cc - bb, mesh, 2 * radius)
         iv = _where(bb, mesh, 3 * radius)
         idv = _where(aa + bb - cc, mesh, 3 * radius)
+        ia, ic, ig, iz, iv, idv = map(xp.asarray, (ia, ic, ig, iz, iv, idv))
         for t in range(m):
             # a_IP b_SI g_PS, followed by the sum over S.
             left = (
@@ -86,5 +88,5 @@ def exchange(factors, cores, taus, *, radius, batch=None):
                     z[iz, t, :, u, :][:, :, None, :]
                     * b[idv, u].swapaxes(1, 2)[:, None, :, :]
                 )
-                total += np.einsum("aij,aij->", y, right.reshape(y.shape))
+                total += xp.einsum("aij,aij->", y, right.reshape(y.shape))
     return float(-0.25 * total.real)

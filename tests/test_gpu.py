@@ -2,13 +2,17 @@
 
 import numpy as np
 import pytest
+from test_convolution import system
 
+from kisdf_rccd import convolution, sosex, sosex_local
 from kisdf_rccd.direct import closed, energies
 from kisdf_rccd.isdf import Factors
 
+pytestmark = pytest.mark.gpu
 
-@pytest.mark.gpu
-def test_cupy_complex_sosex():
+
+@pytest.fixture(scope="module")
+def cp():
     cp = pytest.importorskip("cupy", exc_type=ImportError)
     try:
         available = cp.cuda.runtime.getDeviceCount()
@@ -16,7 +20,15 @@ def test_cupy_complex_sosex():
         pytest.skip(f"CUDA unavailable ({exc})")
     if not available:
         pytest.skip("No CUDA device")
+    return cp
 
+
+def on_gpu(x, cp):
+    arrays = x.eo, x.ev, x.o, x.v, x.kernel
+    return Factors(x.mesh, *map(cp.asarray, arrays), xp=cp)
+
+
+def test_cupy_complex_sosex(cp):
     rng = np.random.default_rng(103)
 
     def orbitals():
@@ -26,7 +38,7 @@ def test_cupy_complex_sosex():
     kernel = np.tile(np.eye(2, dtype=complex), (3, 1, 1))
     arrays = (np.zeros((3, 1)), np.ones((3, 1)), orbitals(), orbitals(), kernel)
     cpu = Factors(mesh, *arrays)
-    gpu = Factors(mesh, *map(cp.asarray, arrays), xp=cp)
+    gpu = on_gpu(cpu, cp)
     q = 1
     gap, u = cpu.transitions(q)
     b = u @ u.conj().T
@@ -39,3 +51,87 @@ def test_cupy_complex_sosex():
     assert abs(float(logdet) - direct) < 1e-12
     assert abs(float(trace) - direct) < 1e-12
     assert abs(float(gpu.sosex(q, f)) - exchange) < 1e-12
+
+
+def test_galerkin(cp, tmp_path):
+    x = system()
+    gpu = on_gpu(x, cp)
+    taus = [0.08, 0.7]
+    actual = convolution.moments(gpu, 0.73, order=2)
+    assert isinstance(actual, cp.ndarray)
+    np.testing.assert_allclose(
+        actual.get(), convolution.moments(x, 0.73, order=2), rtol=0, atol=1e-11
+    )
+    cpu_blocks = convolution.iter_solve(x, taus, diagnostics=True)
+    gpu_blocks = convolution.iter_solve(gpu, cp.asarray(taus), diagnostics=True)
+    for ref, block in zip(cpu_blocks, gpu_blocks, strict=True):
+        assert (block.q, block.rank) == (ref.q, ref.rank)
+        for attr in ("energy", "residual_norm", "interaction_norm"):
+            assert type(getattr(block, attr)) is float
+            assert abs(getattr(block, attr) - getattr(ref, attr)) < 1e-11
+        np.testing.assert_allclose(
+            block.dense(gpu).get(), ref.dense(x), rtol=0, atol=1e-11
+        )
+    path = tmp_path / "cores.npy"
+    np.save(path, convolution.solve_cores(x, taus))
+    saved = np.load(path, mmap_mode="r")
+    cores = convolution.solve_cores(gpu, taus)
+    np.testing.assert_allclose(cores.get(), saved, rtol=0, atol=1e-11)
+    args = taus, 2, (5, 0, 2), (1, 1, 0)
+    expected = convolution.core_element(x, saved, *args)
+    for z in (saved, cores):
+        assert abs(complex(convolution.core_element(gpu, z, *args)) - expected) < 1e-11
+
+
+def test_exchange_shells(cp):
+    x = system((1, 2, 5))
+    gpu = on_gpu(x, cp)
+    taus = [0, 0.65]
+    cores = convolution.solve_cores(x, taus)
+    cpu = (x, cores, taus)
+    cuda = (gpu, cp.asarray(cores), taus)
+    ref = sosex.prepare(*cpu, bounds=True)
+    actual = sosex.prepare(*cuda, bounds=True)
+    # Independent accumulation for the (1, 2, 5) mesh in C order.
+    power = np.zeros((3, *ref.error_weight.shape))
+    np.add.at(power, [0, 1, 2, 2, 1, 1, 1, 2, 2, 1], abs(ref.occ_hat) ** 2)
+    expected = [
+        (np.sqrt(power[r + 1 :].sum(axis=0)) * ref.error_weight).sum() for r in range(3)
+    ]
+    np.testing.assert_allclose(actual.bounds().get(), expected, atol=1e-12, rtol=0)
+    np.testing.assert_allclose(ref.bounds(), expected, atol=1e-12, rtol=0)
+    np.testing.assert_allclose(
+        actual.shells(block=2, workers=2).get(), ref.shells(), atol=1e-11, rtol=0
+    )
+    for radius in (None, 1, 0):
+        assert abs(sosex.exchange(*cuda, radius) - sosex.exchange(*cpu, radius)) < 1e-11
+    independent = sosex.prepare(gpu, convolution.solve_cores(gpu, taus), taus)
+    np.testing.assert_allclose(
+        independent.shells().get(), ref.shells(), atol=1e-11, rtol=0
+    )
+    assert (
+        abs(
+            sosex_local.exchange(*cuda, radius=1) - sosex_local.exchange(*cpu, radius=1)
+        )
+        < 1e-11
+    )
+
+
+def test_vanishing_transfers(cp):
+    o = np.tile([1, 0, 0, 1], 3).reshape(6, 2, 1).astype(complex)
+    e = np.ones((6, 1))
+    x = Factors((6, 1, 1), -0.4 * e, 0.5 * e, o, 1 - o, np.tile(np.eye(2), (6, 1, 1)))
+    x.kernel[1] = 0
+    gpu = on_gpu(x, cp)
+    blocks = list(convolution.iter_solve(gpu, [0, 1], diagnostics=True))
+    assert [b.rank for b in blocks] == [0, 0, 0, 2, 0, 2]
+    for b in blocks:
+        if b.rank == 0:
+            assert b.energy == 0 and not cp.any(b.core)
+    assert blocks[1].residual_norm == blocks[1].interaction_norm == 0
+    np.testing.assert_allclose(
+        convolution.solve_cores(gpu, [0, 1]).get(),
+        convolution.solve_cores(x, [0, 1]),
+        atol=1e-11,
+        rtol=0,
+    )

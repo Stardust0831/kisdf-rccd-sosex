@@ -1,0 +1,8 @@
+basis,n,p,m,interval_ms,samples,sampled_peak_mib
+szv,2,32,4,50,27,380
+dzvp,3,104,2,50,76,598
+dzvp,4,104,2,50,234,808
+dzvp,5,48,2,50,173,636
+model,4,2,2,50,45,358
+model,6,2,2,50,78,358
+model,8,2,2,50,173,360
