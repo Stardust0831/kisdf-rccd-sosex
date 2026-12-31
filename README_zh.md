@@ -18,7 +18,7 @@ python -m pytest -q -rs
 python benchmarks/plot.py
 ```
 
-第一条测试命令运行 14 项轻量 CPU 校验。完整测试套件另含 4 项周期 PySCF 测试与 1 项 CUDA 对比测试，当本机缺少 CuPy 或 GPU 设备时自动跳过。绘图脚本只读取 [`benchmarks/`](benchmarks/) 下的 CSV 文件，打印拟合参数并重新生成全部三张图表，无需重新运行 SCF。
+第一条测试命令运行轻量 CPU 校验。完整测试套件另含周期 PySCF 测试与 1 项 CUDA 对比测试，当本机缺少 CuPy 或 GPU 设备时自动跳过。绘图脚本只读取 [`benchmarks/`](benchmarks/) 下的 CSV 文件，打印拟合参数并重新生成全部三张图表，无需重新运行 SCF。
 
 下面给出在等能隙小矩阵块上对比两套求解器的最小示例：
 
@@ -113,6 +113,47 @@ E_{x,q}=\frac{1}{2N_k^2}\mathrm{Re}
 ```
 
 核变换 $`\widehat V_g`$ 预先缓存，每批压缩列只需一次正向 FFT 并查取反频索引。代码同时保留双 FFT 卷积与显式稠密交换路径以供对拍。
+
+### 插值基上的 Laplace–Galerkin 振幅和 SOSEX
+
+[CPU 求解器](kisdf_rccd/convolution.py)接收 NumPy 版 `Factors`，要求间接带隙为正。所有转移共用 $`m`$ 个虚时间节点，振幅核心 `Z[q,t,I,u,J]` **只有一个动量指标**。以下 $`D_q`$ 为对角能隙矩阵，$`Z_q`$ 表示该基下的振幅核心。
+
+```math
+\begin{aligned}
+R^q_{kia,I} &= o_{ki}(I)\,v_{k+q,a}(I)^*, &
+W_t^q &= e^{-\tau_t D_q}R^q,\\
+M_j^q(s)&=R^{q\dagger} D_q^j e^{-sD_q}R^q, &
+T_q &\approx W^q Z_q W^{q\dagger}.
+\end{aligned}
+```
+
+对每个时间和，用占据态与虚态传播子的 FFT 互相关一次得到所有转移的 $`M_0`$ 和 $`M_1`$。它们分别给出库仑加权前的重叠矩阵与能隙矩阵块。求解器对加权基 $`[e^{-\tau_t D_q}U_q]_t`$ 做正交化，舍去重叠矩阵的小本征值，再调用 `direct.closed` 求解投影后的 Riccati 方程。`iter_solve(x, taus, diagnostics=True)` 逐个返回各转移的能量，并用 $`M_2`$ 估计完整残差。对 `block.energy` 做 $`q`$ 平均即得直接相关能。请分别检查时间网格和重叠阈值 `s_tol` 的收敛性。
+
+```python
+from pathlib import Path
+from kisdf_rccd import convolution, sosex
+from kisdf_rccd.isdf import Factors
+from kisdf_rccd.systems import orbitals
+
+mf = orbitals("Si", "szv", 2, Path("."))
+x = Factors.build(mf, (2, 2, 2), 32)
+taus = convolution.shared_taus(x, 4)
+cores = convolution.solve_cores(x, taus)  # (8, 4, 32, 4, 32)
+print(sosex.exchange(x, cores, taus))  # Ha/cell
+print(sosex.prepare(x, cores, taus).shells().cumsum())
+```
+
+若已保存核心，可用原始轨道数据和时间网格调用 `convolution.core_element(x, cores, taus, q, left, right)` 读取单个振幅。左右跃迁分别用 `(k, i, a)` 表示，其中 `k` 为一维网格编号。该函数只读取选定的转移，支持 NumPy 内存映射数组。
+
+[SOSEX](kisdf_rccd/sosex.py) 已对 $`q`$ 取平均。将一条占据态传播子按晶格位移展开后，每个位移上交换动量 $`x=-k-l-q`$ 与 $`q`$ 的求和分成两组 FFT。默认保留全部位移，结果与**同一组振幅**的显式交换收缩一致。指定 `radius` 时，按最短周期晶格坐标的最大范数截断。可用逐壳累积能量检查收敛性，`prepare(..., bounds=True).bounds()` 给出仅针对这一截断的保守误差上界。
+
+| ISDF 拟合后的步骤 | 固定单胞、插值点数和时间网格时的开销 |
+|---|---|
+| 求出全部振幅核心，插值点数为 $`P`$ | 时间 $`O(N_k\log N_k)`$，存储 $`O(N_k m^2 P^2)`$，每个转移的求解维数至多为 $`mP`$ |
+| 一条占据线保留 $`L`$ 个位移 | $`O(L N_k\log N_k)`$，全量求和时 $`L=N_k`$ |
+| [三条传播子同时截断](kisdf_rccd/sosex_local.py) | 固定半径时部分 DFT 为 $`O(N_k)`$，另需收缩 $`L^3`$ 个位移三元组 |
+
+所需半径与材料及精度要求有关。三线截断的误差和计算前因子都可能更大。运行 `python -m benchmarks.galerkin --full --local`，可在[双带模型](benchmarks/galerkin.py)上对比两种截断与全量结果。[硅晶体测试](tests/test_sosex.py)在同一组拟合积分下分别检查投影误差和收缩误差。
 
 ## 数值精度校验
 

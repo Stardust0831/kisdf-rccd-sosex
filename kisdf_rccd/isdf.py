@@ -1,5 +1,7 @@
 """Periodic occupied-virtual ISDF on an ordered Gamma-centered PySCF mesh."""
 
+from functools import cached_property
+
 import numpy as np
 from pyscf.pbc import tools
 
@@ -9,6 +11,15 @@ from .direct import hermitian
 def differences(mesh):
     grid = np.indices(mesh).reshape(3, -1)
     return np.ravel_multi_index(grid[:, :, None] - grid[:, None], mesh, mode="wrap")
+
+
+def shift(mesh, k, q):
+    """Flat k+q on the wrapped mesh for one transfer, without a pair table."""
+    points = np.unravel_index(k, mesh)
+    step = np.unravel_index(q, mesh)
+    return np.ravel_multi_index(
+        tuple(a + b for a, b in zip(points, step, strict=True)), mesh, mode="wrap"
+    )
 
 
 def band_energies(mf):
@@ -105,8 +116,16 @@ class Factors:
         self.mesh, self.xp = mesh, xp
         self.eo, self.ev, self.o, self.v = eo, ev, o, v
         self.kernel = kernel
-        self.diff = differences(mesh)
-        self.vfft = self.fft(kernel)
+
+    @cached_property
+    def vfft(self):
+        """Forward kernel transform for Factors.sosex."""
+        return self.fft(self.kernel)
+
+    @cached_property
+    def diff(self):
+        """Only transition-space methods need the quadratic pair table."""
+        return differences(self.mesh)
 
     @classmethod
     def build(cls, mf, mesh, p, xp=np, *, weighted=False):
@@ -124,14 +143,17 @@ class Factors:
         e = xp.asarray(band_energies(mf))
         weights = (e[:, :no], e[:, no:]) if weighted else None
         ids = select(o, v, p, xp, energies=weights)
-        diff = differences(mesh)
+        k = np.arange(len(mo))
+        negative = np.ravel_multi_index(
+            -np.indices(mesh).reshape(3, -1), mesh, mode="wrap"
+        )
         kernel = xp.empty((len(mo), len(ids), len(ids)), dtype=mo.dtype)
         for i, q in enumerate(cell.make_kpts(mesh, wrap_around=True)):
-            neg = diff[0, i]
+            neg = negative[i]
             if neg < i:
                 kernel[i] = kernel[neg].conj()
             else:
-                z = fit(o, v, ids, diff[:, neg], xp)
+                z = fit(o, v, ids, shift(mesh, k, i), xp)
                 u = project(cell, coords, z, q, xp)
                 kernel[i] = u.real if i == neg else u
         return cls(mesh, e[:, :no], e[:, no:], o[:, ids], v[:, ids], kernel, xp)
