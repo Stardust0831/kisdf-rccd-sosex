@@ -3,7 +3,7 @@
 import numpy as np
 import pytest
 from test_convolution import system
-from test_sosex import check_fft_precision, problem
+from test_sosex import check_cancelling_core, check_fft_precision, problem
 
 from kisdf_rccd import convolution, sosex, sosex_local
 from kisdf_rccd.direct import closed, energies
@@ -127,6 +127,10 @@ def test_fft_precision(cp):
     x = on_gpu(system((1, 2, 3)), cp)
     taus = [0.0, 0.65]
     check_fft_precision(x, convolution.solve_cores(x, taus), taus)
+
+
+def test_cancelling_core(cp):
+    check_cancelling_core(cp)
 
 
 @pytest.mark.parametrize(

@@ -94,6 +94,7 @@ def benchmark(module, x, taus, precision):
     ready = now()
     terms = ex.shells()
     stop = now()
+    effective = getattr(ex, "fft_precision", precision)
     print(module.__name__, precision, stop - start, terms)
     del ex
     triangle = module.prepare(x, z, taus, bounds=True).bounds()
@@ -110,6 +111,7 @@ def benchmark(module, x, taus, precision):
         ex.shells()
         times = profile.times()
     stats = {
+        "effective_precision": effective,
         "total_s": stop - start,
         "shells_s": stop - ready,
         "fft_s": times["fft"],

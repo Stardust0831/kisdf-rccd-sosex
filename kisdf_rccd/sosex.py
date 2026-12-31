@@ -15,6 +15,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from functools import partial
 from operator import index
+from warnings import warn
 
 import numpy as np
 
@@ -113,6 +114,11 @@ class Exchange:
     error_weight: np.ndarray | None
     xp: object = np
     pairable: bool = False
+
+    @property
+    def fft_precision(self):
+        """Effective inner FFT precision, including any safety fallback."""
+        return "fp32" if self.vir_hat.dtype == self.xp.complex64 else "fp64"
 
     def bounds(self):
         """Upper bounds on absolute cutoff errors in Ha/cell, indexed by radius.
@@ -324,19 +330,48 @@ def _gram_weight(factors, taus, occ, vir, kernel, cores):
     return xp.where(positive, xp.minimum(weight, triangle), triangle)
 
 
+def _fp32_scale(occ, vir, kernel, cores, xp):
+    """RMS roundoff indicator in Ha/cell for the full displacement sum.
+
+    Under incoherent accumulation, the two inner FFTs contribute N, the
+    averaged occupied transform 1/sqrt(N), and the N² m² P⁴ summands
+    contribute N m P² before the 1/(4N) normalization. This is a screening
+    heuristic, independent of the cutoff bound and of any selected radius.
+    """
+    n, m, p, _ = occ.shape
+
+    def rms(a):
+        return xp.linalg.norm(a) / np.sqrt(a.size)
+
+    factor = float(np.finfo(np.float32).eps) * np.sqrt(n) * m * p**2 / 4
+    return float(factor * (rms(occ) * rms(vir)) ** 2 * rms(kernel) * rms(cores))
+
+
 def prepare(factors, cores, taus, *, bounds=False, fft_precision="fp64"):
     """Transform all momenta once, optionally preparing a cutoff error bound.
 
     True uses absolute core entries. "gram" also contracts the right
     transition line and retains the tighter estimate for each left pair.
-    fft_precision="fp32" uses complex64 for the inner FFTs and their
-    pointwise products. Bounds cover truncation only, excluding roundoff.
+    fft_precision="fp32" requests complex64 for inner FFTs and their
+    products. Large cancellation risk warns and keeps FP64 before casting.
+    Inspect Exchange.fft_precision for the effective precision. Bounds
+    cover truncation only, excluding roundoff.
     """
     if fft_precision not in ("fp64", "fp32"):
         raise ValueError("Expected fft_precision of fp64 or fp32")
     o, weights, occ, vir, kernel, cores, mesh = _lines(factors, cores, taus)
     n = len(o)
     xp = factors.xp
+    if fft_precision == "fp32":
+        scale = _fp32_scale(occ, vir, kernel, cores, xp)
+        if not np.isfinite(scale) or scale > 1e-4:
+            warn(
+                f"SOSEX FP32 cancellation risk (RMS indicator {scale:.3g} Ha/cell). "
+                "Using FP64 for the inner FFTs.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+            fft_precision = "fp64"
     fft = _fft(xp)
     pairable = _pairable(mesh, xp, occ, vir, kernel, cores)
     error_weight = None

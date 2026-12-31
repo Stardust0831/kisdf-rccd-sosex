@@ -41,6 +41,7 @@ def measure(x, m, precision):
     return {
         "m": m,
         "precision": precision,
+        "effective_precision": ex.fft_precision,
         "mean_rank": rank,
         "solve_s": split - start,
         "prepare_bounds_s": ready - split,

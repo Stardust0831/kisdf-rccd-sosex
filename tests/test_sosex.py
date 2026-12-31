@@ -119,6 +119,7 @@ def check_fft_precision(x, cores, taus):
     xp = x.xp
     default = sosex.prepare(x, cores, taus)
     single = sosex.prepare(x, cores, taus, fft_precision="fp32")
+    assert single.fft_precision == "fp32"
     for name in ("vir_hat", "kernel_hat", "core_hat"):
         assert getattr(default, name).dtype == xp.complex128
         assert getattr(single, name).dtype == xp.complex64
@@ -138,6 +139,26 @@ def check_fft_precision(x, cores, taus):
 
 def test_fft_precision():
     check_fft_precision(*problem((1, 2, 3)))
+
+
+def check_cancelling_core(xp):
+    # With identical sample rows, the large rank-one part is exactly null.
+    # Storing the core in FP32 erases both -1/4 diagonal corrections.
+    a = xp.ones((1, 2, 1))
+    x = Factors((1, 1, 1), xp.zeros((1, 1)), xp.ones((1, 1)), a, a, xp.eye(2)[None], xp)
+    z = xp.array([[-1e8 - 0.25, 1e8], [1e8, -1e8 - 0.25]]).reshape(1, 1, 2, 1, 2)
+    ref = sosex.prepare(x, z, [0], bounds="gram")
+    with pytest.warns(RuntimeWarning, match="FP32 cancellation.*FP64"):
+        guarded = sosex.prepare(x, z, [0], bounds="gram", fft_precision="fp32")
+    assert guarded.fft_precision == "fp64"
+    xp.testing.assert_array_equal(guarded.shells(), ref.shells())
+    xp.testing.assert_array_equal(guarded.bounds(), ref.bounds())
+    with pytest.warns(RuntimeWarning, match="FP32 cancellation"):
+        assert sosex.exchange(x, z, [0], fft_precision="fp32") == 0.5
+
+
+def test_cancelling_core():
+    check_cancelling_core(np)
 
 
 def test_core_exchange_against_dense_and_fft():
