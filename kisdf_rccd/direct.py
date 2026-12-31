@@ -60,15 +60,16 @@ def iterate(gap, b, tol=4e-15, maxiter=1000):
 def casida(gap, b, *, raw=False):
     """Independent positive Casida frequencies as singular values of a factor."""
     # W = C C^H. SVD avoids squaring the condition number for the low modes.
-    c = np.sqrt(gap)[:, None] * linalg.cholesky(np.diag(gap) + 2 * b, lower=True)
+    d = np.sqrt(gap)
+    c = d[:, None] * linalg.cholesky(np.diag(gap) + 2 * b, lower=True)
     if raw:
         omega = linalg.svdvals(c)
         return fsum(np.concatenate((omega, -gap, -b.diagonal().real))) * 0.5
     u, omega, _ = linalg.svd(c)
-    # Sum (omega_j - gap_i) |U_ij|^2 by rationalizing each difference.
-    d = np.sqrt(gap)
-    shift = (2 * d[:, None] * b * d) @ u / (gap[:, None] + omega)
-    return (np.vdot(u, shift).real - np.trace(b).real) * 0.5
+    # tr(D^-1 W) = tr(D + 2B). Complete the square to avoid subtracting
+    # tr(B): shift_ij = (omega_j - gap_i) U_ij / (2 sqrt(gap_i)).
+    shift = ((b * d) @ u) / (gap[:, None] + omega)
+    return -np.vdot(shift, shift).real
 
 
 def molecular(mf):

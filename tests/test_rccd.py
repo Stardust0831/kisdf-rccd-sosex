@@ -45,6 +45,14 @@ def test_molecule(atom):
         assert abs(x + 0.5 * e) < 1e-14
 
 
+def test_casida_weak_coupling():
+    # Rationalized one-mode energy for a unit gap.
+    b = 1e-12
+    expected = -((b / (np.sqrt(1 + 2 * b) + 1)) ** 2)
+    actual = casida(np.ones(1), np.array([[b]]))
+    np.testing.assert_allclose(actual, expected, rtol=1e-14, atol=0)
+
+
 def test_stability_and_zero_coupling():
     d = np.array([0.25, 2.0, 4.0])
     b = np.zeros((3, 3))
