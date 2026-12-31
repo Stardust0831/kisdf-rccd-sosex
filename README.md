@@ -18,7 +18,7 @@ python -m pytest -q -rs
 python benchmarks/plot.py
 ```
 
-The first test command runs 14 short CPU checks. The full suite adds four periodic PySCF tests and one CUDA comparison, which skips when CuPy or a device is unavailable. The plotting script reads only the [CSV files](benchmarks/), prints fitted parameters and regenerates all three figures. No SCF is needed for plotting.
+The first test command runs short CPU checks. The full suite adds periodic PySCF tests and one CUDA comparison, which skips when CuPy or a device is unavailable. The plotting script reads only the [CSV files](benchmarks/), prints fitted parameters and regenerates all three figures. No SCF is needed for plotting.
 
 To compare the two solvers on a small block with equal gaps, try
 
@@ -113,6 +113,47 @@ E_{x,q}=\frac{1}{2N_k^2}\mathrm{Re}
 ```
 
 The kernel transform is cached. Each batch of columns needs one forward FFT and an opposite-frequency lookup. The two-FFT convolution and explicit dense exchange remain available for comparison.
+
+### Laplace–Galerkin amplitudes and SOSEX on interpolation points
+
+The [CPU solver](kisdf_rccd/convolution.py) shares $`m`$ imaginary times across all transfers. Given NumPy `Factors` and a positive indirect gap, it stores the projected amplitude as `Z[q,t,I,u,J]` with **one momentum index**. Here $`D_q`$ is the diagonal gap and $`Z_q`$ denotes the amplitude core in this basis.
+
+```math
+\begin{aligned}
+R^q_{kia,I} &= o_{ki}(I)\,v_{k+q,a}(I)^*, &
+W_t^q &= e^{-\tau_t D_q}R^q,\\
+M_j^q(s)&=R^{q\dagger} D_q^j e^{-sD_q}R^q, &
+T_q &\approx W^q Z_q W^{q\dagger}.
+\end{aligned}
+```
+
+For each time sum, FFT correlations of occupied and virtual propagators give $`M_0`$ and $`M_1`$ for all transfers. These are the overlap and gap blocks before Coulomb weighting. The solver orthogonalizes the weighted basis $`[e^{-\tau_t D_q}U_q]_t`$, drops small overlap eigenvalues, then solves the projected Riccati equation with `direct.closed`. Use `iter_solve(x, taus, diagnostics=True)` for per-transfer energies and full residual estimates from $`M_2`$. Average `block.energy` over $`q`$. Check convergence in both the time grid and the overlap threshold `s_tol`.
+
+```python
+from pathlib import Path
+from kisdf_rccd import convolution, sosex
+from kisdf_rccd.isdf import Factors
+from kisdf_rccd.systems import orbitals
+
+mf = orbitals("Si", "szv", 2, Path("."))
+x = Factors.build(mf, (2, 2, 2), 32)
+taus = convolution.shared_taus(x, 4)
+cores = convolution.solve_cores(x, taus)  # (8, 4, 32, 4, 32)
+print(sosex.exchange(x, cores, taus))  # Ha/cell
+print(sosex.prepare(x, cores, taus).shells().cumsum())
+```
+
+To read a single amplitude from saved cores, pass the original factors and time grid to `convolution.core_element(x, cores, taus, q, left, right)`. Each transition is a `(k, i, a)` triple with a flat mesh index. This reads only the selected transfer, including when `cores` is a memory-mapped NumPy array.
+
+[SOSEX](kisdf_rccd/sosex.py) already averages over $`q`$. Expanding one occupied propagator in lattice displacements separates the exchange transfer $`x=-k-l-q`$ and $`q`$ into two FFT sums per displacement. The default retains all displacements and reproduces the dense exchange contraction **for the supplied amplitudes**. A finite `radius` cuts off the wrapped maximum norm in lattice coordinates. Check the cumulative shell energies for convergence. `prepare(..., bounds=True).bounds()` gives a conservative bound on this cutoff error alone.
+
+| Stage after the ISDF fit | Mesh cost at fixed cell, point count and time grid |
+|---|---|
+| All cores with $`P`$ points | $`O(N_k\log N_k)`$ time and $`O(N_k m^2 P^2)`$ storage, including a solve of dimension at most $`mP`$ per transfer |
+| One occupied line, $`L`$ displacements | $`O(L N_k\log N_k)`$, with $`L=N_k`$ for the full sum |
+| [Three truncated lines](kisdf_rccd/sosex_local.py) | $`O(N_k)`$ for partial DFTs at fixed radius, plus $`L^3`$ displacement triples |
+
+The required radius can depend on the material and target accuracy. The three-line approximation can have a larger error and prefactor. Run `python -m benchmarks.galerkin --full --local` to compare both cutoffs with the full sum on a [two-band model](benchmarks/galerkin.py). The [Si check](tests/test_sosex.py) separates projection and contraction errors at a fixed fit.
 
 ## Numerical checks
 
