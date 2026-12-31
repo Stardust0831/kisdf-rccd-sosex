@@ -18,7 +18,7 @@ python -m pytest -q -rs
 python benchmarks/plot.py
 ```
 
-第一条测试命令运行轻量 CPU 校验。完整测试套件另含周期 PySCF 测试与 1 项 CUDA 对比测试，当本机缺少 CuPy 或 GPU 设备时自动跳过。绘图脚本只读取 [`benchmarks/`](benchmarks/) 下的 CSV 文件，打印拟合参数并重新生成全部三张图表，无需重新运行 SCF。
+第一条测试命令运行轻量 CPU 校验。完整测试套件另含周期 PySCF 测试与 CUDA 对比测试，当本机缺少 CuPy 或 GPU 设备时自动跳过。绘图脚本只读取 [`benchmarks/`](benchmarks/) 下的 CSV 文件，打印拟合参数并重新生成全部三张图表，无需重新运行 SCF。
 
 下面给出在等能隙小矩阵块上对比两套求解器的最小示例：
 
@@ -58,9 +58,9 @@ E_{d,q}=\tfrac12\mathrm{Re}\,\mathrm{Tr}(B^\dagger T),
 \qquad E_{x,q}=-\tfrac12\mathrm{Re}\,\mathrm{Tr}(K^\dagger T).
 ```
 
-### 确定性多 k 点 ISDF 选点
+### 确定性多 k 点 ISDF 选点与拟合
 
-[选点模块](kisdf_rccd/isdf.py)在整张均匀实空间网格上执行确定性无随机选点。对跨**全部**动量对的占据轨道与虚轨道，概念上构造乘积特征：
+[选点与拟合模块](kisdf_rccd/isdf.py)在整张均匀实空间网格上执行确定性无随机选点。对跨**全部**动量对的占据轨道与虚轨道，概念上构造乘积特征：
 
 ```math
 A_{r,ikak'}=o_{ki}(r)^*v_{k'a}(r)\sqrt{w_{ikak'}},
@@ -68,11 +68,16 @@ A_{r,ikak'}=o_{ki}(r)^*v_{k'a}(r)\sqrt{w_{ikak'}},
 (\epsilon_{k'a}-\epsilon_{ki})^{-1}.
 ```
 
-主元 Cholesky 每次选取 $`\mathrm{Re}(AA^\dagger)`$ 中剩余对角元最大的格点，并按需仅生成当前列。逆能隙加权模式通过薄 SVD 分解轨道对权重矩阵。选定一组原胞插值点后，对每个动量转移 $`q`$ 独立做无权最小二乘拟合与 FFT 库仑投影，得到插值点上的有效核 $`V_q`$。记采样后的跃迁密度为 $`\rho_q`$，则直接块自动分解为 $`B=(2/N_k)\rho_q^\dagger V_q\rho_q=UU^\dagger`$。
+主元 Cholesky 每次选取 $`\mathrm{Re}(AA^\dagger)`$ 中剩余对角元最大的格点，并按需仅生成当前列。逆能隙加权选点模式（`weighted=True`）通过薄 SVD 分解轨道对权重矩阵。选定一组原胞插值点后，对每个动量转移 $`q`$ 做最小二乘拟合与 FFT 库仑投影，得到插值点上的有效核 $`V_q`$。记采样后的跃迁密度为 $`\rho_q`$，则直接块自动分解为 $`B=(2/N_k)\rho_q^\dagger V_q\rho_q=UU^\dagger`$。
+
+在完全保留默认无权行为的前提下，本模块新增两项可选改进：
+
+- **逆能隙加权最小二乘拟合（`weighted_fit=True`）**：求解 $`Z = (A W B^\dagger)(B W B^\dagger)^+`$（$`W=\mathrm{diag}(1/\Delta)`$），使拟合目标与静态独立粒子响应的 $`1/\Delta`$ 权重对齐。在硅（GTH-DZVP、$`4^3`$ 网格）上，保持 104 个普通选点并开启 `weighted_fit=True`，即可将 104 与 208 点的 dRPA 差从 **96.18 压低至 1.80 meV/atom**（SOSEX 从 22.16 降至 5.53 meV/atom），而仅加权选点为 74.13 / 21.06 meV/atom；相对 $`2^3`$ 精确 FFTDF 真值，`weighted_fit=True` 在 156 点即达 **−0.68 / −0.014 meV/atom**（同时开启选点与拟合加权为 **−0.14 / −0.067**）。
+- **无权 GPU 建核的 $`k`$-FFT 互相关优化**：默认无权 GPU 路径通过沿 $`k`$ 网格的 $`O(N_k\log N_k)`$ FFT 互相关一次构建所有时间反演独立转移的交叉 Gram（超出 1/4 可用显存预算自动平滑回退逐 $`q`$ 路径），并复用实原子基在 $`(k,-k)`$ 上的共轭对称性，使 $`4^3\text{–}5^3`$ 硅体系的无权 GPU `Factors.build` 提速 **2.15×–3.21×**。
 
 ![随插值点数增加，硅 dRPA 与 SOSEX 的相邻档位能量变化](benchmarks/convergence.png)
 
-插值点数从 312 增至 416 时，普通选点下的 dRPA 与 SOSEX 相邻变化幅值分别为 0.055 与 0.035 meV/atom。逆能隙加权在部分档位表现更优，但并非在所有区间一致占优。完整扫点数据见 [Si 与 LiH 扫点表](benchmarks/convergence.csv)。
+插值点数从 312 增至 416 时，普通选点下的 dRPA 与 SOSEX 相邻变化幅值分别为 0.055 与 0.035 meV/atom。完整扫点数据见 [Si 与 LiH 扫点表](benchmarks/convergence.csv)。
 
 ### 虚频 Woodbury 与 Nyström 低秩振幅
 
@@ -136,16 +141,19 @@ from kisdf_rccd.isdf import Factors
 from kisdf_rccd.systems import orbitals
 
 mf = orbitals("Si", "szv", 2, Path("."))
-x = Factors.build(mf, (2, 2, 2), 32)
+x = Factors.build(mf, (2, 2, 2), 32, weighted_fit=True)
 taus = convolution.shared_taus(x, 4)
 cores = convolution.solve_cores(x, taus)  # (8, 4, 32, 4, 32)
-print(sosex.exchange(x, cores, taus))  # Ha/cell
-print(sosex.prepare(x, cores, taus).shells().cumsum())
+print(sosex.exchange(x, cores, taus))  # Ha/cell（默认全 FP64）
+print(sosex.prepare(x, cores, taus, bounds="gram").shells().cumsum())
 ```
 
 若已保存核心，可用原始轨道数据和时间网格调用 `convolution.core_element(x, cores, taus, q, left, right)` 读取单个振幅。左右跃迁分别用 `(k, i, a)` 表示，其中 `k` 为一维网格编号。该函数只读取选定的转移，支持 NumPy 内存映射数组。
 
-[SOSEX](kisdf_rccd/sosex.py) 已对 $`q`$ 取平均。将一条占据态传播子按晶格位移展开后，每个位移上交换动量 $`x=-k-l-q`$ 与 $`q`$ 的求和分成两组 FFT。默认保留全部位移，结果与**同一组振幅**的显式交换收缩一致。指定 `radius` 时，按最短周期晶格坐标的最大范数截断。可用逐壳累积能量检查收敛性，`prepare(..., bounds=True).bounds()` 给出仅针对这一截断的保守误差上界。
+[SOSEX](kisdf_rccd/sosex.py) 已对 $`q`$ 取平均。将一条占据态传播子按晶格位移展开后，每个位移上交换动量 $`x=-k-l-q`$ 与 $`q`$ 的求和分成两组 FFT。默认保留全部位移，结果与**同一组振幅**的显式交换收缩一致。指定 `radius` 时，按最短周期晶格坐标的最大范数截断。可用逐壳累积能量检查收敛性。`prepare(...)` 与 `exchange(...)` 另提供两项可选控制：
+
+- **更紧致的 Gram 收缩截断上界（`bounds="gram"`）**：先通过 $`M_0(q, \tau_u + \tau_v)`$ 收缩右侧一条跃迁线再取范数，避免旧版逐元素绝对值求和（`bounds=True`）丢失相消。在 $`2^3\text{–}4^3`$ 硅算例上，`bounds="gram"` 将保守截断上界收紧 **30×–2,800×**，并把 $`2^3`$ SZV 独立核 CPU/GPU 漂移从 `4.12e-6` 降至 `4.01e-9 Ha/cell`，且完全不改变振幅、秩与壳层能量。
+- **单精度内层 FFT 工作数组（`fft_precision="fp32"`）**：保持 `moments`、核心求解与矩阵乘法全部为 FP64（dRPA 零误差、高秩正交化绝对稳定），仅将带宽受限的 SOSEX 内层 3D FFT 工作数组降为 `complex64`。在 Tesla V100 上可为 $`3^3\text{–}5^3`$ 硅/DZVP 带来 **1.09×–1.56×** 端到端拟合后提速，且 SOSEX 误差 `<= 0.0146 meV/atom`。默认保持 `"fp64"`。
 
 | ISDF 拟合后的步骤 | 固定单胞、插值点数和时间网格时的开销 |
 |---|---|
@@ -157,19 +165,19 @@ print(sosex.prepare(x, cores, taus).shells().cumsum())
 
 #### Tesla V100 CUDA 实测基准（`convolution` + `sosex`，拟合后阶段）
 
-传入 CuPy 版 `Factors`（`xp=cupy`）即可将全转移 FFT 矩、投影 Riccati 求解与分块 SOSEX 收缩全程留在 GPU 上执行。以下为同节点单张 16 GiB Tesla V100 对比 8 核 CPU（8 个位移并发线程、每线程 1 OpenBLAS 线程，默认 `s_tol=1e-10`，详见[完整报告与 CSV](REPORT.md)）在硅原胞（PBE/GTH-PBE，21³ 网格，固定无加权 ISDF 拟合）上的实测结果：
+传入 CuPy 版 `Factors`（`xp=cupy`）即可将全转移 FFT 矩、投影 Riccati 求解与分块 SOSEX 收缩全程留在 GPU 上执行。以下为单张 16 GiB Tesla V100 对比 8 核 CPU（默认 `s_tol=1e-10`，详见[完整报告](REPORT.md)）在硅原胞（PBE/GTH-PBE，21³ 网格，固定无权 ISDF 拟合）上的实测结果：
 
-| 基组 | $`k`$ 网格 | $`P`$ | 节点数 | 截断半径 | CPU (s) | V100 (s) | 加速比 | 活跃显存池 (MiB) | 采样显存 (MiB) | 截断差 (Ha/cell) |
+| 基组 | $`k`$ 网格 | $`P`$ | 节点数 | 截断半径 | CPU (s) | V100 FP64 (s) | CPU/GPU | V100 `fft_precision="fp32"` (s) | `FFT32` 相对 FP64 | `FFT32` SOSEX 误差 (meV/atom) |
 |---|---|---:|---:|---|---:|---:|---:|---:|---:|---:|
-| GTH-SZV | 2³ | 32 | 4 | Full | 0.305 | 0.182 | 1.68× | 15.8 | 380 | 0 |
-| GTH-DZVP | 3³ | 104 | 2 | Full | 35.397 | 1.517 | **23.34×** | 145.3 | 598 | 0 |
-| GTH-DZVP | 4³ | 104 | 2 | 1 | 73.604 | 3.466 | **21.24×** | 250.3 | 808 | −5.20e−4 |
-| GTH-DZVP | 4³ | 104 | 2 | Full | 167.099 | 7.048 | **23.71×** | 250.3 | 808 | 0 |
-| GTH-DZVP | 5³ | 48 | 2 | 1 | 15.800 | 1.958 | **8.07×** | 144.9 | 636 | +8.48e−5 |
-| GTH-DZVP | 5³ | 48 | 2 | Full | 65.233 | 5.193 | **12.56×** | 144.9 | 636 | 0 |
+| GTH-SZV | 2³ | 32 | 4 | Full | 0.305 | 0.182 | 1.68× | — | — | — |
+| GTH-DZVP | 3³ | 104 | 2 | Full | 35.397 | 1.517 | **23.34×** | 1.306 | **1.19×** | 7.8e−4 |
+| GTH-DZVP | 4³ | 104 | 2 | Full | 167.099 | 7.048 | **23.71×** | 6.603 | **1.09×** | 4.5e−4 |
+| GTH-DZVP | 4³ | 208 | 2 | Full | — | 59.636 | — | 50.102 | **1.19×** | 1.46e−2 |
+| GTH-DZVP | 5³ | 48 | 2 | Full | 65.233 | 5.193 | **12.56×** | 3.714 | **1.42×** | 1.7e−4 |
+| GTH-DZVP | 5³ | 104 | 2 | Full | — | 50.396 | — | 32.266 | **1.56×** | 1.3e−5 |
 
-- **精度与条件数说明**：在上述默认计时参数下，CPU 与 V100 的 dRPA 差异 `<= 2.05e-15 Ha/cell`、全量 SOSEX 差异 `<= 6.89e-15 Ha/cell`、各壳层差异 `<= 6.79e-13 Ha/cell`。由于保守误差上界 `bounds()` 直接对振幅核心绝对值求和（不发生正负抵消），在无加权默认拟合的近病态基底上，两端独立求解的核心会使 `bounds()` 出现最大 `4.10e-6 Ha/cell` 的偏差（共享同一核心时 `<= 7.28e-12`）；在另列的逆能隙加权/阈值对照表（[`benchmarks/cuda_parity.csv`](benchmarks/cuda_parity.csv)）中，两端独立核心的上界差异降至 `<= 3.18e-12 Ha/cell`。
-- **极小矩阵开销**：在仅有 2 个插值点的玩具双带模型（投影维数 `<= 4×4`）上，核函数启动开销占主导，CPU 更快（`0.06×–0.11×`）；进入真实体系规模（如 $`P=48\text{–}104`$）后 GPU 优势充分体现。
+- **为何实测后刻意不把 FP16 Tensor Core 纳入主库**：我们在同款 V100 上实测了带动态缩放的 FP16 Tensor Core（`CUBLAS_COMPUTE_32F`，单切片与双切片）并通过运行时跟踪与 SASS 反汇编实锤触发 `HMMA.884.F32.F32`。尽管大稠密复数方阵在 `4096×4096` 可达 **9.41×**（`56.1 TFLOP/s`，盈亏平衡点 `576×576`），但在全部五组硅实测上端到端均**变慢**（单切片 `0.80×–0.93×`，双切片 `0.67×–0.82×`）。根因在于：(1) SOSEX 内层 3D FFT 占总耗时的 **49.6%–72.0%**，而 GEMM 仅占 **9.8%–20.7%**；(2) SOSEX 矩阵乘输出宽度仅为 $`N=N_{\mathrm{occ}}=4`$（约 `2 FLOP/byte`，带宽受限）。此外，高秩工况（`3³ / P=320`）下任何低精度 `moments`（含 FP32 与双切片 TC）都会在 $`1/\sqrt{\lambda}`$ 正交化后出现负投影能隙。因此主库保留全 FP64 默认值，仅提供直击真正热区的轻量选项 `fft_precision="fp32"`（[完整实证见 REPORT.md](REPORT.md)）。
+- **精度与极小体系**：在默认 FP64 参数下，CPU 与 V100 的 dRPA 差异 `<= 2.05e-15 Ha/cell`、全量 SOSEX 差异 `<= 6.89e-15 Ha/cell`、各壳层差异 `<= 6.79e-13 Ha/cell`；独立核评估截断上界时建议使用 `bounds="gram"`。在极小的 2 点双带模型（`<= 4×4`）上启动开销占主导，CPU 更快（`0.06×–0.11×`）。
 
 ## 数值精度校验
 
@@ -191,7 +199,7 @@ print(sosex.prepare(x, cores, taus).shells().cumsum())
 
 ## V100 实测
 
-GPU 基准在 [Open-SAI 集群](https://www.open-sai.com/?lang=en-US) 的单张 Tesla V100-SXM2 16 GiB 上运行，软件环境为 PySCF 2.15.1、NumPy 2.5.5、SciPy 1.18.1 与 CuPy 13.6.0。除另行说明外，周期算例均使用 PBE 轨道、GTH-PBE 赝势与 $`21^3`$ 实空间网格。计时均为预热后的单次同步墙钟时间。
+GPU 基准在 [Open-SAI 集群](https://www.open-sai.com/?lang=en-US) 的单张 Tesla V100-SXM2 16 GiB 上运行，软件环境为 PySCF 2.15.1、NumPy 2.5.5、SciPy 1.18.1 与 CuPy 13.6.0。除另行说明外，周期算例均使用 PBE 轨道、GTH-PBE 赝势与 $`21^3`$ 实空间网格。计时均为预热后的单次同步墙钟时间（`Factors.build` 对照取 3 次中位数）。
 
 ### 全流程求解标度
 

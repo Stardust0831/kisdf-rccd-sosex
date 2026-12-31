@@ -62,6 +62,31 @@ def test_gamma_spin_and_sign():
     assert sosex.exchange(x, z, [0]) == pytest.approx(0.125, abs=1e-14)
 
 
+def check_fft_precision(x, cores, taus):
+    xp = x.xp
+    default = sosex.prepare(x, cores, taus)
+    single = sosex.prepare(x, cores, taus, fft_precision="fp32")
+    for name in ("vir_hat", "kernel_hat", "core_hat"):
+        assert getattr(default, name).dtype == xp.complex128
+        assert getattr(single, name).dtype == xp.complex64
+    assert single.occ_hat.dtype == single.o.dtype == cores.dtype == xp.complex128
+    assert single.weights.dtype == xp.float64
+    shells = single.shells(block=2)
+    assert shells.dtype == xp.float64
+    xp.testing.assert_allclose(shells, default.shells(block=2), rtol=2e-6, atol=1e-12)
+    energy = sosex.exchange(x, cores, taus, block=2, fft_precision="fp32")
+    assert energy == pytest.approx(float(shells.sum()), abs=1e-14)
+    reference = sosex.exchange(x, cores, taus, block=2, fft_precision="fp64")
+    assert energy == pytest.approx(reference, rel=2e-6)
+    for func in (sosex.prepare, sosex.exchange):
+        with pytest.raises(ValueError, match="fft_precision"):
+            func(x, cores, taus, fft_precision="fp16")
+
+
+def test_fft_precision():
+    check_fft_precision(*problem((1, 2, 3)))
+
+
 def test_core_exchange_against_dense_and_fft():
     x, cores, taus = problem((2, 3, 2))
     dense = fft = 0.0
@@ -88,6 +113,35 @@ def test_shells_and_bound():
         assert abs(energy - filtered(*data, radius)) < 1e-12
     subset = prepared.shells(1, block=1, workers=2)
     np.testing.assert_allclose(subset, shells[:2], atol=1e-12, rtol=0)
+
+
+def test_gram_bound_against_explicit_right_transitions():
+    x, cores, _ = problem((1, 2, 5))
+    taus = np.array([0.15, 0.68])
+    n, p, _ = x.o.shape
+    m = len(taus)
+    fast = sosex.prepare(x, cores, taus, bounds=True)
+    tight = sosex.prepare(x, cores, taus, bounds="gram")
+    norms = np.zeros((m, p))
+    for q, block in enumerate(cores):
+        ka = x.diff[:, x.diff[0, q]]
+        gap = x.ev[ka, None, :] - x.eo[:, :, None]
+        rho = np.einsum("kpi,kpa->kiap", x.o, x.v[ka].conj())
+        w = np.einsum("tkia,kiap->kiatp", np.exp(-taus[:, None, None, None] * gap), rho)
+        y = block.reshape(m * p, m * p) @ w.reshape(-1, m * p).conj().T
+        norms += np.linalg.norm(y, axis=1).reshape(m, p)
+    vir = np.fft.ifftn(tight.vir_hat.reshape(*x.mesh, m, p, p), axes=(0, 1, 2)) * n
+    b = abs(vir.reshape(n, m, p, p)).max(axis=0)
+    c = np.linalg.norm(x.o, axis=2).max(axis=0)
+    d = np.linalg.norm(x.v, axis=2).max(axis=0)
+    weight = np.einsum(
+        "tsi,s,ps,p,ti->tip", b, c, abs(x.kernel).sum(axis=0), d, norms
+    ) / (2 * n**1.5)
+    np.testing.assert_allclose(
+        tight.error_weight, np.minimum(fast.error_weight, weight), rtol=1e-11
+    )
+    shells = tight.shells()
+    assert np.all(abs(shells.cumsum() - shells.sum()) <= tight.bounds() + 1e-12)
 
 
 @pytest.mark.parametrize(

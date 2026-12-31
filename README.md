@@ -18,7 +18,7 @@ python -m pytest -q -rs
 python benchmarks/plot.py
 ```
 
-The first test command runs short CPU checks. The full suite adds periodic PySCF tests and one CUDA comparison, which skips when CuPy or a device is unavailable. The plotting script reads only the [CSV files](benchmarks/), prints fitted parameters and regenerates all three figures. No SCF is needed for plotting.
+The first test command runs short CPU checks. The full suite adds periodic PySCF tests and CUDA comparisons, which skip when CuPy or a GPU device is unavailable. The plotting script reads only the [CSV files](benchmarks/), prints fitted parameters and regenerates all three figures. No SCF is needed for plotting.
 
 To compare the two solvers on a small block with equal gaps, try
 
@@ -68,11 +68,16 @@ A_{r,ikak'}=o_{ki}(r)^*v_{k'a}(r)\sqrt{w_{ikak'}},
 (\epsilon_{k'a}-\epsilon_{ki})^{-1}.
 ```
 
-Pivoted Cholesky picks the largest residual diagonal in $`\mathrm{Re}(AA^\dagger)`$ and generates one column at a time. The inverse-gap option factors the band-pair weights by SVD. For each transfer, an unweighted least-squares fit and FFT Coulomb projection give $`V_q`$ on the selected points. With $`\rho_q`$ the sampled transition densities, $`B=(2/N_k)\rho_q^\dagger V_q\rho_q=UU^\dagger`$.
+Pivoted Cholesky picks the largest residual diagonal in $`\mathrm{Re}(AA^\dagger)`$ and generates one column at a time. The inverse-gap selection option (`weighted=True`) factors the band-pair weights by SVD. For each transfer, least-squares fitting and FFT Coulomb projection give $`V_q`$ on the selected points. With $`\rho_q`$ the sampled transition densities, $`B=(2/N_k)\rho_q^\dagger V_q\rho_q=UU^\dagger`$.
+
+Two opt-in improvements accelerate accuracy and GPU setup while leaving the default unweighted behavior unchanged:
+
+- **Inverse-gap weighted least-squares fit (`weighted_fit=True`)**: Solves $`Z = (A W B^\dagger)(B W B^\dagger)^+`$ with $`W = \mathrm{diag}(1/\Delta)`$, aligning the fitting metric with the $`1/\Delta`$ weight of the static independent-particle response. On diamond Si (GTH-DZVP, 4³ mesh), keeping 104 unweighted points and switching on `weighted_fit=True` shrinks the 104-to-208-point dRPA gap from **96.18 to 1.80 meV/atom** (SOSEX from 22.16 to 5.53 meV/atom), whereas weighting selection alone yields 74.13 / 21.06 meV/atom. Against exact 2³ FFTDF reference energies, `weighted_fit=True` reaches **−0.68 / −0.014 meV/atom** already at 156 points (**−0.14 / −0.067** with both `weighted=True` and `weighted_fit=True`).
+- **k-FFT cross-correlation GPU build**: On the default unweighted GPU path, `Factors.build` evaluates the $`k`$-space cross-Gram for all time-reversal-independent transfers in $`O(N_k\log N_k)`$ via FFT cross-correlation (with an automatic 1/4-VRAM budget fallback to per-$`q`$ fitting) and exploits real-AO conjugate symmetry across $`(k,-k)`$ pairs, speeding up unweighted GPU `Factors.build` by **2.15×–3.21×** on 4³–5³ Si meshes.
 
 ![Successive changes in silicon dRPA and SOSEX as the point count increases](benchmarks/convergence.png)
 
-At 312 to 416 points, unweighted dRPA and SOSEX change by 0.055 and 0.035 meV/atom in magnitude. These are successive differences. Inverse-gap weighting improves some intervals and worsens others. [Si and LiH sweep](benchmarks/convergence.csv).
+At 312 to 416 points, unweighted dRPA and SOSEX change by 0.055 and 0.035 meV/atom in magnitude. These are successive differences. [Si and LiH sweep](benchmarks/convergence.csv).
 
 ### Imaginary-frequency Woodbury and Nyström amplitudes
 
@@ -136,16 +141,19 @@ from kisdf_rccd.isdf import Factors
 from kisdf_rccd.systems import orbitals
 
 mf = orbitals("Si", "szv", 2, Path("."))
-x = Factors.build(mf, (2, 2, 2), 32)
+x = Factors.build(mf, (2, 2, 2), 32, weighted_fit=True)
 taus = convolution.shared_taus(x, 4)
 cores = convolution.solve_cores(x, taus)  # (8, 4, 32, 4, 32)
-print(sosex.exchange(x, cores, taus))  # Ha/cell
-print(sosex.prepare(x, cores, taus).shells().cumsum())
+print(sosex.exchange(x, cores, taus))  # Ha/cell (FP64 default)
+print(sosex.prepare(x, cores, taus, bounds="gram").shells().cumsum())
 ```
 
 To read a single amplitude from saved cores, pass the original factors and time grid to `convolution.core_element(x, cores, taus, q, left, right)`. Each transition is a `(k, i, a)` triple with a flat mesh index. This reads only the selected transfer, including when `cores` is a memory-mapped NumPy array.
 
-[SOSEX](kisdf_rccd/sosex.py) already averages over $`q`$. Expanding one occupied propagator in lattice displacements separates the exchange transfer $`x=-k-l-q`$ and $`q`$ into two FFT sums per displacement. The default retains all displacements and reproduces the dense exchange contraction **for the supplied amplitudes**. A finite `radius` cuts off the wrapped maximum norm in lattice coordinates. Check the cumulative shell energies for convergence. `prepare(..., bounds=True).bounds()` gives a conservative bound on this cutoff error alone.
+[SOSEX](kisdf_rccd/sosex.py) already averages over $`q`$. Expanding one occupied propagator in lattice displacements separates the exchange transfer $`x=-k-l-q`$ and $`q`$ into two FFT sums per displacement. The default retains all displacements and reproduces the dense exchange contraction **for the supplied amplitudes**. A finite `radius` cuts off the wrapped maximum norm in lattice coordinates. Check the cumulative shell energies for convergence. Two opt-in controls are available on `prepare(...)` and `exchange(...)`:
+
+- **Tighter cutoff bounds (`bounds="gram"`)**: Contracts one right transition line via $`M_0(q, \tau_u + \tau_v)`$ before taking norms, avoiding cancellation loss in elementwise absolute-value bounds (`bounds=True`). Across 2³–4³ Si benchmarks, `bounds="gram"` tightens the conservative cutoff bound by **30×–2,800×** and reduces independent-core CPU/GPU drift on 2³ SZV from `4.12e-6` to `4.01e-9 Ha/cell` without altering amplitudes, ranks, or energies.
+- **Single-precision inner FFT (`fft_precision="fp32"`)**: Keeps `moments`, `solve_cores`, and matrix contractions in FP64 (so dRPA is bitwise identical and high-rank orthogonalization stays stable), while running only the bandwidth-bound inner 3D FFT workspace in `complex64`. On a Tesla V100, this delivers **1.09×–1.56×** end-to-end post-fit speedup across 3³–5³ Si/DZVP with `<= 0.0146 meV/atom` SOSEX deviation. Default remains `"fp64"`.
 
 | Stage after the ISDF fit | Mesh cost at fixed cell, point count and time grid |
 |---|---|
@@ -157,19 +165,19 @@ The required radius can depend on the material and target accuracy. The three-li
 
 #### Tesla V100 CUDA benchmarks (`convolution` + `sosex`, post-fit)
 
-Passing CuPy `Factors` (`xp=cupy`) keeps FFT moments, projected Riccati solves, and blocked SOSEX contractions on the GPU. Same-node measurements on a single 16 GiB Tesla V100 versus 8 CPU threads (1 OpenBLAS thread per displacement worker, default `s_tol=1e-10`, [full protocol & CSVs](REPORT.md)) on primitive silicon (PBE/GTH-PBE, 21³ grid, fixed unweighted ISDF fit):
+Passing CuPy `Factors` (`xp=cupy`) keeps FFT moments, projected Riccati solves, and blocked SOSEX contractions on the GPU. Same-node measurements on a single 16 GiB Tesla V100 versus 8 CPU threads (1 OpenBLAS thread per displacement worker, default `s_tol=1e-10`, [full protocol & analysis](REPORT.md)) on primitive silicon (PBE/GTH-PBE, 21³ grid, fixed unweighted ISDF fit):
 
-| Basis | Mesh | $`P`$ | Nodes | Radius | CPU (s) | V100 (s) | Speedup | Live GPU pool (MiB) | Sampled VRAM (MiB) | Cutoff Δ (Ha/cell) |
+| Basis | Mesh | $`P`$ | Nodes | Radius | CPU (s) | V100 FP64 (s) | CPU/GPU | V100 `fft_precision="fp32"` (s) | `FFT32` vs FP64 | `FFT32` SOSEX Δ (meV/atom) |
 |---|---|---:|---:|---|---:|---:|---:|---:|---:|---:|
-| GTH-SZV | 2³ | 32 | 4 | Full | 0.305 | 0.182 | 1.68× | 15.8 | 380 | 0 |
-| GTH-DZVP | 3³ | 104 | 2 | Full | 35.397 | 1.517 | **23.34×** | 145.3 | 598 | 0 |
-| GTH-DZVP | 4³ | 104 | 2 | 1 | 73.604 | 3.466 | **21.24×** | 250.3 | 808 | −5.20e−4 |
-| GTH-DZVP | 4³ | 104 | 2 | Full | 167.099 | 7.048 | **23.71×** | 250.3 | 808 | 0 |
-| GTH-DZVP | 5³ | 48 | 2 | 1 | 15.800 | 1.958 | **8.07×** | 144.9 | 636 | +8.48e−5 |
-| GTH-DZVP | 5³ | 48 | 2 | Full | 65.233 | 5.193 | **12.56×** | 144.9 | 636 | 0 |
+| GTH-SZV | 2³ | 32 | 4 | Full | 0.305 | 0.182 | 1.68× | — | — | — |
+| GTH-DZVP | 3³ | 104 | 2 | Full | 35.397 | 1.517 | **23.34×** | 1.306 | **1.19×** | 7.8e−4 |
+| GTH-DZVP | 4³ | 104 | 2 | Full | 167.099 | 7.048 | **23.71×** | 6.603 | **1.09×** | 4.5e−4 |
+| GTH-DZVP | 4³ | 208 | 2 | Full | — | 59.636 | — | 50.102 | **1.19×** | 1.46e−2 |
+| GTH-DZVP | 5³ | 48 | 2 | Full | 65.233 | 5.193 | **12.56×** | 3.714 | **1.42×** | 1.7e−4 |
+| GTH-DZVP | 5³ | 104 | 2 | Full | — | 50.396 | — | 32.266 | **1.56×** | 1.3e−5 |
 
-- **Precision & conditioning notes**: Under the default timing settings above, CPU and V100 agree to `<= 2.05e-15 Ha/cell` for dRPA, `<= 6.89e-15 Ha/cell` for full SOSEX, and `<= 6.79e-13 Ha/cell` per shell. Because `bounds()` sums absolute core entries without cancellation, independently solved cores on ill-conditioned unweighted fits can show up to `4.10e-6 Ha/cell` bound drift (same-core `<= 7.28e-12`); on better-conditioned inverse-gap weighted / tighter-threshold parity checks ([`benchmarks/cuda_parity.csv`](benchmarks/cuda_parity.csv)), independent-core bounds agree within `3.18e-12 Ha/cell`.
-- **Small-matrix overhead**: On the tiny 2-point two-band model (`<= 4×4` projected matrices), kernel-launch overhead makes the CPU faster (`0.06×–0.11×`); GPU acceleration pays off once realistic $`P`$ and $`N_k`$ saturate cuFFT and cuBLAS.
+- **Why FP16 Tensor Core GEMMs were benchmarked and intentionally omitted**: We evaluated dynamically scaled FP16 Tensor Core (`CUBLAS_COMPUTE_32F`, single-slice and two-slice) on the same Tesla V100 and confirmed `HMMA.884.F32.F32` dispatch via runtime traces and SASS disassembly. While large dense complex square matrices reach **9.41×** (`56.1 TFLOP/s` at `4096×4096`, crossover at `576×576`), all five silicon production benchmarks **slowed down** (`0.80×–0.93×` single-slice, `0.67×–0.82×` two-slice). Two hardware bottlenecks explain why: (1) inner 3D FFTs dominate **49.6%–72.0%** of wall time while SOSEX GEMMs take only **9.8%–20.7%**; and (2) SOSEX contractions have narrow output width $`N=N_{\mathrm{occ}}=4`$ (~`2 FLOP/byte`, bandwidth-bound). Moreover, at high rank (`3³ / P=320`), low-precision `moments` (even FP32 or two-slice TC) lose positive projected gaps during $`1/\sqrt{\lambda}`$ orthogonalization. Keeping FP64 default and exposing only lightweight `fft_precision="fp32"` targets the true bottleneck without risking numerical instability ([full evidence in REPORT.md](REPORT.md)).
+- **Precision & conditioning**: Under default FP64 settings, CPU and V100 agree to `<= 2.05e-15 Ha/cell` for dRPA, `<= 6.89e-15 Ha/cell` for full SOSEX, and `<= 6.79e-13 Ha/cell` per shell. Use `bounds="gram"` when evaluating cutoff bounds with independently solved cores. On the tiny 2-point two-band model (`<= 4×4` projected matrices), launch overhead favors CPU (`0.06×–0.11×`).
 
 ## Numerical checks
 
@@ -191,7 +199,7 @@ The first-order amplitude reproduces the MP2 direct and exchange terms $`2E_{\rm
 
 ## V100 measurements
 
-GPU measurements used one Tesla V100-SXM2 16 GiB on the [Open-SAI cluster](https://www.open-sai.com/?lang=en-US), with PySCF 2.15.1, NumPy 2.5.5, SciPy 1.18.1 and CuPy 13.6.0. Periodic runs used PBE orbitals, GTH-PBE pseudopotentials and a 21³ real-space grid unless specified otherwise. Timings are single synchronized runs after warm-up.
+GPU measurements used one Tesla V100-SXM2 16 GiB on the [Open-SAI cluster](https://www.open-sai.com/?lang=en-US), with PySCF 2.15.1, NumPy 2.5.5, SciPy 1.18.1 and CuPy 13.6.0. Periodic runs used PBE orbitals, GTH-PBE pseudopotentials and a 21³ real-space grid unless specified otherwise. Timings are single synchronized runs after warm-up (median of 3 builds for `Factors.build` comparisons).
 
 ### Full solver
 

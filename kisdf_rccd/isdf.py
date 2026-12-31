@@ -44,8 +44,11 @@ def select(o, v, p, xp=np, *, energies=None, tol=1e-13):
     x = o.transpose(1, 0, 2).reshape(ng, -1).conj()
     y = v.transpose(1, 0, 2).reshape(ng, -1)
     if energies is None:
-        left = xp.ones((x.shape[1], 1))
-        right = xp.ones((y.shape[1], 1))
+        diag = (abs(x) ** 2).sum(axis=1) * (abs(y) ** 2).sum(axis=1)
+
+        def column(pivot):
+            return ((x @ x[pivot].conj()) * (y @ y[pivot].conj())).real
+
     else:
         eo, ev = energies
         gap = ev.ravel()[None, :] - eo.ravel()[:, None]
@@ -55,7 +58,13 @@ def select(o, v, p, xp=np, *, energies=None, tol=1e-13):
         u, s, vh = xp.linalg.svd(1 / gap, full_matrices=False)
         keep = s > xp.finfo(s.dtype).eps * s[0]
         left, right = u[:, keep] * s[keep], vh[keep].T
-    diag = (((abs(x) ** 2) @ left) * ((abs(y) ** 2) @ right)).sum(axis=1)
+        diag = (((abs(x) ** 2) @ left) * ((abs(y) ** 2) @ right)).sum(axis=1)
+
+        def column(pivot):
+            a = x @ (x[pivot].conj()[:, None] * left)
+            b = y @ (y[pivot].conj()[:, None] * right)
+            return (a * b).sum(axis=1).real
+
     threshold = float(diag.max()) * tol
     factor = xp.empty((min(ng, p), ng), dtype=diag.dtype)
     ids = []
@@ -63,9 +72,7 @@ def select(o, v, p, xp=np, *, energies=None, tol=1e-13):
         pivot = int(diag.argmax())
         if diag[pivot] <= threshold:
             break
-        a = x @ (x[pivot].conj()[:, None] * left)
-        b = y @ (y[pivot].conj()[:, None] * right)
-        col = (a * b).sum(axis=1).real
+        col = column(pivot)
         if j:
             col -= factor[:j, pivot] @ factor[:j]
         factor[j] = col / xp.sqrt(diag[pivot])
@@ -77,27 +84,73 @@ def select(o, v, p, xp=np, *, energies=None, tol=1e-13):
     return np.asarray(ids)
 
 
-def fit(o, v, ids, ka, xp):
-    """Least squares of rho_ka(r)=o_k(r)* v_{k+q}(r) using two-point Grams."""
-    nk, ng = o.shape[:2]
-    p = len(ids)
-    oh = o[:, ids].transpose(0, 2, 1).conj()
-    vh = v[ka][:, ids].transpose(0, 2, 1).conj()
-
-    def gram(rows):
-        s = (o[:, rows] @ oh).conj()
-        s *= v[:, rows][ka] @ vh
-        return s.sum(axis=0)
-
-    w, u = xp.linalg.eigh(hermitian(gram(ids)))
+def _interpolate(cross, ids, xp):
+    w, u = xp.linalg.eigh(hermitian(cross[ids]))
     keep = w > w[-1] * 1e-12
     inv = (u[:, keep] / w[keep]) @ u[:, keep].conj().T
-    z = xp.empty((ng, p), dtype=o.dtype)
-    step = max(1, (64 << 20) // (nk * p * o.itemsize))
+    return cross @ inv
+
+
+def fit(o, v, ids, ka, xp, *, energies=None):
+    """Fit o_k(r)* v_{k+q}(r), optionally minimizing sum |error|²/gap."""
+    nk, ng = o.shape[:2]
+    p = len(ids)
+    if energies is None:
+        oh = o[:, ids].transpose(0, 2, 1).conj()
+        vh = v[:, ids][ka].transpose(0, 2, 1).conj()
+
+        def gram(rows):
+            s = (o[:, rows] @ oh).conj()
+            s *= v[:, rows][ka] @ vh
+            return s.sum(axis=0)
+
+        width = p
+    else:
+        eo, ev = energies
+        gap = ev[ka, None, :] - eo[:, :, None]
+        if not xp.all(gap > 0):
+            raise ValueError("Positive excitation gaps required")
+
+        def pairs(rows):
+            a = o[:, rows].transpose(1, 0, 2).conj()
+            b = v[:, rows][ka].transpose(1, 0, 2)
+            return (a[:, :, :, None] * b[:, :, None, :]).reshape(len(a), -1)
+
+        right = pairs(ids).conj().T / gap.reshape(-1, 1)
+
+        def gram(rows):
+            return pairs(rows) @ right
+
+        width = o.shape[2] * v.shape[2]
+
+    cross = xp.empty((ng, p), dtype=o.dtype)
+    step = max(1, (64 << 20) // (nk * width * o.itemsize))
     for i in range(0, ng, step):
         batch = slice(i, i + step)
-        z[batch] = gram(batch) @ inv
-    return z
+        cross[batch] = gram(batch)
+    return _interpolate(cross, ids, xp)
+
+
+def _fft_grams(mesh, o, v, ids, transfers, xp):
+    """Cross-Grams G[q,r,I] from k correlations on grid slabs."""
+    nk, ng = o.shape[:2]
+    p = len(ids)
+    step = max(1, (64 << 20) // (nk * p * o.itemsize))
+    grams = xp.empty((len(transfers), ng, p), dtype=o.dtype)
+    oh, vh = (x[:, ids].conj().swapaxes(1, 2) for x in (o, v))
+    axes = (0, 1, 2)
+    for i in range(0, ng, step):
+        rows = slice(i, i + step)
+        # IFFT(conj(FFT(A)) FFT(B))[q] = sum_k A[k]* B[k+q].
+        a = xp.fft.fftn((o[:, rows] @ oh).reshape(*mesh, -1), axes=axes)
+        b = xp.fft.fftn((v[:, rows] @ vh).reshape(*mesh, -1), axes=axes)
+        xp.conjugate(a, out=a)
+        b *= a
+        del a
+        block = xp.fft.ifftn(b, axes=axes).reshape(nk, -1, p)
+        grams[:, rows] = block[transfers]
+        del b, block
+    return grams
 
 
 def project(cell, coords, z, q, xp):
@@ -128,7 +181,8 @@ class Factors:
         return differences(self.mesh)
 
     @classmethod
-    def build(cls, mf, mesh, p, xp=np, *, weighted=False):
+    def build(cls, mf, mesh, p, xp=np, *, weighted=False, weighted_fit=False):
+        """Use inverse gaps in point selection and/or the fit independently."""
         cell = mf.cell
         if not np.allclose(cell.make_kpts(mesh), mf.kpts, rtol=0, atol=1e-9):
             raise ValueError("Expected an ordered Gamma-centered PySCF grid")
@@ -137,25 +191,62 @@ class Factors:
         if not (np.all(occ[:, :no] == 2) and np.all(occ[:, no:] == 0)):
             raise ValueError("Need a gapped restricted determinant at every k")
         coords = cell.get_uniform_grids()
-        ao = np.asarray(cell.eval_gto("PBCGTOval", coords, kpts=mf.kpts))
-        mo = xp.asarray(ao) @ xp.asarray(mf.mo_coeff)
-        o, v = mo[:, :, :no], mo[:, :, no:]
-        e = xp.asarray(band_energies(mf))
-        weights = (e[:, :no], e[:, no:]) if weighted else None
-        ids = select(o, v, p, xp, energies=weights)
-        k = np.arange(len(mo))
+        k = np.arange(len(mf.kpts))
         negative = np.ravel_multi_index(
             -np.indices(mesh).reshape(3, -1), mesh, mode="wrap"
         )
+        transfers = k[k <= negative]
+        # Only real atomic basis functions obey this relation directly.
+        # Keep the actual MO rotations at both k points.
+        ao = cell.eval_gto("PBCGTOval", coords, kpts=np.asarray(mf.kpts)[transfers])
+        basis = xp.asarray(np.asarray(ao))
+        coeff = xp.asarray(mf.mo_coeff)
+        mo = xp.empty((len(k), len(coords), coeff.shape[-1]), dtype=complex)
+        mo[transfers] = basis @ coeff[transfers]
+        other = np.flatnonzero(transfers < negative[transfers])
+        if len(other):
+            partners = negative[transfers[other]]
+            mo[partners] = basis[other].conj() @ coeff[partners]
+        del ao, basis
+        o, v = mo[:, :, :no], mo[:, :, no:]
+        e = xp.asarray(band_energies(mf))
+        energies = (e[:, :no], e[:, no:])
+        ids = select(o, v, p, xp, energies=energies if weighted else None)
         kernel = xp.empty((len(mo), len(ids), len(ids)), dtype=mo.dtype)
-        for i, q in enumerate(cell.make_kpts(mesh, wrap_around=True)):
+        grams = None
+        if xp is not np and not weighted_fit:
+            free, _ = xp.cuda.runtime.memGetInfo()
+            pool = xp.get_default_memory_pool()
+            available = free + pool.free_bytes()
+            if pool.get_limit():
+                available = min(available, pool.get_limit() - pool.used_bytes())
+            # Leave room for the slab FFTs, eigensolver and projection.
+            cache_bytes = len(transfers) * len(coords) * len(ids) * mo.itemsize
+            if cache_bytes <= available // 4:
+                try:
+                    grams = _fft_grams(mesh, o, v, ids, transfers, xp)
+                except xp.cuda.memory.OutOfMemoryError:
+                    # Fragmentation can rule out a single contiguous cache.
+                    pass
+        qpts = cell.make_kpts(mesh, wrap_around=True)
+        for j, i in enumerate(transfers):
             neg = negative[i]
-            if neg < i:
-                kernel[i] = kernel[neg].conj()
+            if grams is None:
+                z = fit(
+                    o,
+                    v,
+                    ids,
+                    shift(mesh, k, i),
+                    xp,
+                    energies=energies if weighted_fit else None,
+                )
             else:
-                z = fit(o, v, ids, shift(mesh, k, i), xp)
-                u = project(cell, coords, z, q, xp)
-                kernel[i] = u.real if i == neg else u
+                z = _interpolate(grams[j], ids, xp)
+            u = project(cell, coords, z, qpts[i], xp)
+            kernel[i] = u.real if i == neg else u
+            if neg != i:
+                kernel[neg] = u.conj()
+            del z
         return cls(mesh, e[:, :no], e[:, no:], o[:, ids], v[:, ids], kernel, xp)
 
     def fft(self, x, inverse=False):

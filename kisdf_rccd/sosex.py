@@ -18,7 +18,7 @@ from operator import index
 
 import numpy as np
 
-from .convolution import _fft, _inputs, _times
+from .convolution import _fft, _inputs, _times, moments
 
 
 def _transform(a, mesh, fft):
@@ -169,31 +169,79 @@ def _error_weight(occ, vir, kernel, cores, xp):
     return w * 0.25
 
 
-def prepare(factors, cores, taus, *, bounds=False):
-    """Transform all momenta once, optionally preparing a cutoff error bound."""
+def _gram_weight(factors, taus, occ, vir, kernel, cores):
+    """Contract the right transition line before bounding the absolute value.
+
+    For each left row (t,I), ||Z_q W_q^H||² is diag(Z_q M_q Z_q^H).
+    At fixed x,q the map l -> k = -x-l-q permutes the mesh. Cauchy
+    over l therefore pairs that norm with sqrt(Nk) times the RMS tail
+    of the first occupied line. The outer coefficient is 1/(4 Nk).
+    """
+    xp = factors.xp
+    n, m, p, _ = occ.shape
+    z = cores.reshape(n, m * p, m, p)
+    power = xp.zeros((n, m * p))
+    for u, t in enumerate(taus):
+        for v in range(u + 1):
+            h = moments(factors, t + taus[v], order=0)[0]
+            cross = (z[:, :, u] @ h) * z[:, :, v].conj()
+            power += (1 if u == v else 2) * cross.real.sum(axis=-1)
+    c = xp.linalg.norm(factors.o, axis=2).max(axis=0)
+    d = xp.linalg.norm(factors.v, axis=2).max(axis=0)
+    b = abs(vir).max(axis=0).swapaxes(1, 2)
+    a = (b * c) @ abs(kernel).sum(axis=0).T
+    norms = xp.sqrt(xp.maximum(power, 0)).sum(axis=0).reshape(m, p, 1)
+    weight = a * d * norms / (4 * n**0.5)
+    # Near a null row, roundoff in the Gram can lose all significant
+    # digits. Retain the triangle bound there and cap the other rows.
+    triangle = _error_weight(occ, vir, kernel, cores, xp)
+    positive = (power > 0).all(axis=0).reshape(m, p, 1)
+    return xp.where(positive, xp.minimum(weight, triangle), triangle)
+
+
+def prepare(factors, cores, taus, *, bounds=False, fft_precision="fp64"):
+    """Transform all momenta once, optionally preparing a cutoff error bound.
+
+    True uses absolute core entries. "gram" also contracts the right
+    transition line and retains the tighter estimate for each left pair.
+    fft_precision="fp32" uses complex64 for the inner FFTs and their
+    pointwise products. Bounds cover truncation only, excluding roundoff.
+    """
+    if fft_precision not in ("fp64", "fp32"):
+        raise ValueError("Expected fft_precision of fp64 or fp32")
     o, weights, occ, vir, kernel, cores, mesh = _lines(factors, cores, taus)
     n = len(o)
     xp = factors.xp
     fft = _fft(xp)
-    error_weight = _error_weight(occ, vir, kernel, cores, xp) if bounds else None
+    error_weight = None
+    if bounds == "gram":
+        error_weight = _gram_weight(factors, _times(taus), occ, vir, kernel, cores)
+    elif bounds:
+        error_weight = _error_weight(occ, vir, kernel, cores, xp)
+
+    def work(x):
+        return x.astype(xp.complex64) if fft_precision == "fp32" else x
+
     # Average only orbital propagators. The sums over x and q are unscaled.
     return Exchange(
         mesh,
         o,
         weights,
         _transform(occ, mesh, fft) / n,
-        _transform(vir, mesh, fft) / n,
-        _transform(kernel.conj(), mesh, fft),
-        _transform(cores, mesh, fft),
+        work(_transform(vir, mesh, fft) / n),
+        work(_transform(kernel.conj(), mesh, fft)),
+        work(_transform(cores, mesh, fft)),
         error_weight,
         xp,
     )
 
 
-def exchange(factors, cores, taus, radius=None, *, block=None):
+def exchange(factors, cores, taus, radius=None, *, block=None, fft_precision="fp64"):
     """Return q-averaged SOSEX in Ha/cell for cores from solve_cores.
 
-    radius=None keeps all displacements, exact for the input amplitudes.
+    radius=None keeps all displacements. As in prepare, fft_precision
+    controls only the inner FFTs and their pointwise products.
     Keeping L displacements costs O(L Nk log Nk) at fixed cell and time grid.
     """
-    return float(prepare(factors, cores, taus).shells(radius, block).sum())
+    prepared = prepare(factors, cores, taus, fft_precision=fft_precision)
+    return float(prepared.shells(radius, block).sum())

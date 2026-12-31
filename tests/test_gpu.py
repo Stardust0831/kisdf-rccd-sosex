@@ -3,6 +3,7 @@
 import numpy as np
 import pytest
 from test_convolution import system
+from test_sosex import check_fft_precision
 
 from kisdf_rccd import convolution, sosex, sosex_local
 from kisdf_rccd.direct import closed, energies
@@ -100,6 +101,11 @@ def test_exchange_shells(cp):
     ]
     np.testing.assert_allclose(actual.bounds().get(), expected, atol=1e-12, rtol=0)
     np.testing.assert_allclose(ref.bounds(), expected, atol=1e-12, rtol=0)
+    gram = sosex.prepare(*cpu, bounds="gram").bounds()
+    np.testing.assert_allclose(
+        sosex.prepare(*cuda, bounds="gram").bounds().get(), gram, atol=1e-11, rtol=1e-11
+    )
+    assert np.all(gram <= np.asarray(expected) + 1e-12)
     np.testing.assert_allclose(
         actual.shells(block=2, workers=2).get(), ref.shells(), atol=1e-11, rtol=0
     )
@@ -115,6 +121,12 @@ def test_exchange_shells(cp):
         )
         < 1e-11
     )
+
+
+def test_fft_precision(cp):
+    x = on_gpu(system((1, 2, 3)), cp)
+    taus = [0.0, 0.65]
+    check_fft_precision(x, convolution.solve_cores(x, taus), taus)
 
 
 def test_vanishing_transfers(cp):
@@ -135,3 +147,60 @@ def test_vanishing_transfers(cp):
         atol=1e-11,
         rtol=0,
     )
+
+
+@pytest.fixture
+def bloch_pairs():
+    from kisdf_rccd.systems import crystal
+
+    mesh = (3, 1, 1)
+    mf = crystal("Si", "szv", 1, grid=9)
+    mf.kpts = mf.cell.make_kpts(mesh)
+    rng = np.random.default_rng(915)
+    n = mf.cell.nao
+    no = mf.cell.nelectron // 2
+    # Independent complex rotations on the two time-reversed partners.
+    mf.mo_coeff = np.array(
+        [
+            np.linalg.qr(rng.normal(size=(n, n)) + 1j * rng.normal(size=(n, n)))[0]
+            for _ in mf.kpts
+        ]
+    )
+    mf.mo_occ = np.tile(np.where(np.arange(n) < no, 2, 0), (len(mf.kpts), 1))
+    mf.mo_energy = np.tile(np.arange(n, dtype=float), (len(mf.kpts), 1))
+    return mf, mesh
+
+
+@pytest.mark.parametrize("weighted_fit", [False, True])
+def test_build_complex_bloch_pairs(cp, bloch_pairs, weighted_fit):
+    from kisdf_rccd import isdf
+
+    mf, mesh = bloch_pairs
+    no = mf.cell.nelectron // 2
+    coords = mf.cell.get_uniform_grids()
+    mo = np.asarray(mf.cell.eval_gto("PBCGTOval", coords, kpts=mf.kpts)) @ mf.mo_coeff
+    o, v = mo[:, :, :no], mo[:, :, no:]
+    ids = isdf.select(o, v, 10)
+    x = Factors.build(mf, mesh, len(ids), cp, weighted_fit=weighted_fit)
+    np.testing.assert_allclose(x.o.get(), o[:, ids], atol=1e-12, rtol=0)
+    np.testing.assert_allclose(x.v.get(), v[:, ids], atol=1e-12, rtol=0)
+    energies = (mf.mo_energy[:, :no], mf.mo_energy[:, no:]) if weighted_fit else None
+    ka = isdf.shift(mesh, np.arange(len(o)), 1)
+    z = isdf.fit(o, v, ids, ka, np, energies=energies)
+    reference = isdf.project(mf.cell, coords, z, mf.kpts[1], np)
+    np.testing.assert_allclose(x.kernel[1].get(), reference, atol=1e-9, rtol=1e-10)
+    np.testing.assert_allclose(
+        x.kernel[2].get(), reference.conj(), atol=1e-9, rtol=1e-10
+    )
+
+
+def test_weighted_fit_gram_and_single_fft(cp, bloch_pairs):
+    mf, mesh = bloch_pairs
+    x = Factors.build(mf, mesh, 10, cp, weighted_fit=True)
+    taus = convolution.shared_taus(x, 2)
+    cores = convolution.solve_cores(x, taus)
+    ref = sosex.prepare(x, cores, taus, bounds="gram")
+    single = sosex.prepare(x, cores, taus, bounds="gram", fft_precision="fp32")
+    assert single.error_weight.dtype == cp.float64
+    cp.testing.assert_allclose(single.bounds(), ref.bounds(), rtol=1e-12)
+    cp.testing.assert_allclose(single.shells(), ref.shells(), rtol=2e-6, atol=1e-12)
