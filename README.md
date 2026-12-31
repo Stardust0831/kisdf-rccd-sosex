@@ -116,7 +116,7 @@ The kernel transform is cached. Each batch of columns needs one forward FFT and 
 
 ### Laplace–Galerkin amplitudes and SOSEX on interpolation points
 
-The [CPU solver](kisdf_rccd/convolution.py) shares $`m`$ imaginary times across all transfers. Given NumPy `Factors` and a positive indirect gap, it stores the projected amplitude as `Z[q,t,I,u,J]` with **one momentum index**. Here $`D_q`$ is the diagonal gap and $`Z_q`$ denotes the amplitude core in this basis.
+The [Laplace–Galerkin solver](kisdf_rccd/convolution.py) shares $`m`$ imaginary times across all transfers and runs natively on either NumPy or CuPy `Factors` (`xp = factors.xp`). Given a positive indirect gap, it stores the projected amplitude as `Z[q,t,I,u,J]` with **one momentum index**. Here $`D_q`$ is the diagonal gap and $`Z_q`$ denotes the amplitude core in this basis.
 
 ```math
 \begin{aligned}
@@ -154,6 +154,22 @@ To read a single amplitude from saved cores, pass the original factors and time 
 | [Three truncated lines](kisdf_rccd/sosex_local.py) | $`O(N_k)`$ for partial DFTs at fixed radius, plus $`L^3`$ displacement triples |
 
 The required radius can depend on the material and target accuracy. The three-line approximation can have a larger error and prefactor. Run `python -m benchmarks.galerkin --full --local` to compare both cutoffs with the full sum on a [two-band model](benchmarks/galerkin.py). The [Si check](tests/test_sosex.py) separates projection and contraction errors at a fixed fit.
+
+#### Tesla V100 CUDA benchmarks (`convolution` + `sosex`, post-fit)
+
+Passing CuPy `Factors` (`xp=cupy`) keeps FFT moments, projected Riccati solves, and blocked SOSEX contractions on the GPU. Same-node measurements on a single 16 GiB Tesla V100 versus 8 CPU threads (1 OpenBLAS thread per displacement worker, default `s_tol=1e-10`, [full protocol & CSVs](REPORT.md)) on primitive silicon (PBE/GTH-PBE, 21³ grid, fixed unweighted ISDF fit):
+
+| Basis | Mesh | $`P`$ | Nodes | Radius | CPU (s) | V100 (s) | Speedup | Live GPU pool (MiB) | Sampled VRAM (MiB) | Cutoff Δ (Ha/cell) |
+|---|---|---:|---:|---|---:|---:|---:|---:|---:|---:|
+| GTH-SZV | 2³ | 32 | 4 | Full | 0.305 | 0.182 | 1.68× | 15.8 | 380 | 0 |
+| GTH-DZVP | 3³ | 104 | 2 | Full | 35.397 | 1.517 | **23.34×** | 145.3 | 598 | 0 |
+| GTH-DZVP | 4³ | 104 | 2 | 1 | 73.604 | 3.466 | **21.24×** | 250.3 | 808 | −5.20e−4 |
+| GTH-DZVP | 4³ | 104 | 2 | Full | 167.099 | 7.048 | **23.71×** | 250.3 | 808 | 0 |
+| GTH-DZVP | 5³ | 48 | 2 | 1 | 15.800 | 1.958 | **8.07×** | 144.9 | 636 | +8.48e−5 |
+| GTH-DZVP | 5³ | 48 | 2 | Full | 65.233 | 5.193 | **12.56×** | 144.9 | 636 | 0 |
+
+- **Precision & conditioning notes**: Under the default timing settings above, CPU and V100 agree to `<= 2.05e-15 Ha/cell` for dRPA, `<= 6.89e-15 Ha/cell` for full SOSEX, and `<= 6.79e-13 Ha/cell` per shell. Because `bounds()` sums absolute core entries without cancellation, independently solved cores on ill-conditioned unweighted fits can show up to `4.10e-6 Ha/cell` bound drift (same-core `<= 7.28e-12`); on better-conditioned inverse-gap weighted / tighter-threshold parity checks ([`benchmarks/cuda_parity.csv`](benchmarks/cuda_parity.csv)), independent-core bounds agree within `3.18e-12 Ha/cell`.
+- **Small-matrix overhead**: On the tiny 2-point two-band model (`<= 4×4` projected matrices), kernel-launch overhead makes the CPU faster (`0.06×–0.11×`); GPU acceleration pays off once realistic $`P`$ and $`N_k`$ saturate cuFFT and cuBLAS.
 
 ## Numerical checks
 

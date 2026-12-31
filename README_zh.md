@@ -116,7 +116,7 @@ E_{x,q}=\frac{1}{2N_k^2}\mathrm{Re}
 
 ### 插值基上的 Laplace–Galerkin 振幅和 SOSEX
 
-[CPU 求解器](kisdf_rccd/convolution.py)接收 NumPy 版 `Factors`，要求间接带隙为正。所有转移共用 $`m`$ 个虚时间节点，振幅核心 `Z[q,t,I,u,J]` **只有一个动量指标**。以下 $`D_q`$ 为对角能隙矩阵，$`Z_q`$ 表示该基下的振幅核心。
+[Laplace–Galerkin 求解器](kisdf_rccd/convolution.py)原生支持 NumPy 与 CuPy 版 `Factors`（按 `xp = factors.xp` 自动分派），要求间接带隙为正。所有转移共用 $`m`$ 个虚时间节点，振幅核心 `Z[q,t,I,u,J]` **只有一个动量指标**。以下 $`D_q`$ 为对角能隙矩阵，$`Z_q`$ 表示该基下的振幅核心。
 
 ```math
 \begin{aligned}
@@ -154,6 +154,22 @@ print(sosex.prepare(x, cores, taus).shells().cumsum())
 | [三条传播子同时截断](kisdf_rccd/sosex_local.py) | 固定半径时部分 DFT 为 $`O(N_k)`$，另需收缩 $`L^3`$ 个位移三元组 |
 
 所需半径与材料及精度要求有关。三线截断的误差和计算前因子都可能更大。运行 `python -m benchmarks.galerkin --full --local`，可在[双带模型](benchmarks/galerkin.py)上对比两种截断与全量结果。[硅晶体测试](tests/test_sosex.py)在同一组拟合积分下分别检查投影误差和收缩误差。
+
+#### Tesla V100 CUDA 实测基准（`convolution` + `sosex`，拟合后阶段）
+
+传入 CuPy 版 `Factors`（`xp=cupy`）即可将全转移 FFT 矩、投影 Riccati 求解与分块 SOSEX 收缩全程留在 GPU 上执行。以下为同节点单张 16 GiB Tesla V100 对比 8 核 CPU（8 个位移并发线程、每线程 1 OpenBLAS 线程，默认 `s_tol=1e-10`，详见[完整报告与 CSV](REPORT.md)）在硅原胞（PBE/GTH-PBE，21³ 网格，固定无加权 ISDF 拟合）上的实测结果：
+
+| 基组 | $`k`$ 网格 | $`P`$ | 节点数 | 截断半径 | CPU (s) | V100 (s) | 加速比 | 活跃显存池 (MiB) | 采样显存 (MiB) | 截断差 (Ha/cell) |
+|---|---|---:|---:|---|---:|---:|---:|---:|---:|---:|
+| GTH-SZV | 2³ | 32 | 4 | Full | 0.305 | 0.182 | 1.68× | 15.8 | 380 | 0 |
+| GTH-DZVP | 3³ | 104 | 2 | Full | 35.397 | 1.517 | **23.34×** | 145.3 | 598 | 0 |
+| GTH-DZVP | 4³ | 104 | 2 | 1 | 73.604 | 3.466 | **21.24×** | 250.3 | 808 | −5.20e−4 |
+| GTH-DZVP | 4³ | 104 | 2 | Full | 167.099 | 7.048 | **23.71×** | 250.3 | 808 | 0 |
+| GTH-DZVP | 5³ | 48 | 2 | 1 | 15.800 | 1.958 | **8.07×** | 144.9 | 636 | +8.48e−5 |
+| GTH-DZVP | 5³ | 48 | 2 | Full | 65.233 | 5.193 | **12.56×** | 144.9 | 636 | 0 |
+
+- **精度与条件数说明**：在上述默认计时参数下，CPU 与 V100 的 dRPA 差异 `<= 2.05e-15 Ha/cell`、全量 SOSEX 差异 `<= 6.89e-15 Ha/cell`、各壳层差异 `<= 6.79e-13 Ha/cell`。由于保守误差上界 `bounds()` 直接对振幅核心绝对值求和（不发生正负抵消），在无加权默认拟合的近病态基底上，两端独立求解的核心会使 `bounds()` 出现最大 `4.10e-6 Ha/cell` 的偏差（共享同一核心时 `<= 7.28e-12`）；在另列的逆能隙加权/阈值对照表（[`benchmarks/cuda_parity.csv`](benchmarks/cuda_parity.csv)）中，两端独立核心的上界差异降至 `<= 3.18e-12 Ha/cell`。
+- **极小矩阵开销**：在仅有 2 个插值点的玩具双带模型（投影维数 `<= 4×4`）上，核函数启动开销占主导，CPU 更快（`0.06×–0.11×`）；进入真实体系规模（如 $`P=48\text{–}104`$）后 GPU 优势充分体现。
 
 ## 数值精度校验
 
