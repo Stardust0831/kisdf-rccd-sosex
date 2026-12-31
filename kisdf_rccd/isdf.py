@@ -22,6 +22,23 @@ def shift(mesh, k, q):
     )
 
 
+def active_occupied(mf, frozen=0):
+    """Occupied slice for a restricted determinant, with a common core at all k."""
+    no = mf.cell.nelectron // 2
+    occ = np.asarray(mf.mo_occ)
+    if not (np.all(occ[:, :no] == 2) and np.all(occ[:, no:] == 0)):
+        raise ValueError("Need a gapped restricted determinant at every k")
+    if frozen is None:
+        frozen = 0
+    if (
+        isinstance(frozen, (bool, np.bool_))
+        or not isinstance(frozen, (int, np.integer))
+        or not 0 <= frozen < no
+    ):
+        raise ValueError("frozen must be an integer in [0, nocc)")
+    return slice(int(frozen), no)
+
+
 def band_energies(mf):
     """Keep PySCF's zero columns inert, including in quadrature scaling."""
     e = np.array(mf.mo_energy, copy=True)
@@ -181,15 +198,15 @@ class Factors:
         return differences(self.mesh)
 
     @classmethod
-    def build(cls, mf, mesh, p, xp=np, *, weighted=False, weighted_fit=False):
-        """Use inverse gaps in point selection and/or the fit independently."""
+    def build(cls, mf, mesh, p, xp=np, *, weighted=False, weighted_fit=False, frozen=0):
+        """Freeze the lowest occupied bands before point selection and fitting.
+
+        Inverse gaps can weight point selection and the fit independently.
+        """
         cell = mf.cell
         if not np.allclose(cell.make_kpts(mesh), mf.kpts, rtol=0, atol=1e-9):
             raise ValueError("Expected an ordered Gamma-centered PySCF grid")
-        no = cell.nelectron // 2
-        occ = np.asarray(mf.mo_occ)
-        if not (np.all(occ[:, :no] == 2) and np.all(occ[:, no:] == 0)):
-            raise ValueError("Need a gapped restricted determinant at every k")
+        occ = active_occupied(mf, frozen)
         coords = cell.get_uniform_grids()
         k = np.arange(len(mf.kpts))
         negative = np.ravel_multi_index(
@@ -208,9 +225,9 @@ class Factors:
             partners = negative[transfers[other]]
             mo[partners] = basis[other].conj() @ coeff[partners]
         del ao, basis
-        o, v = mo[:, :, :no], mo[:, :, no:]
+        o, v = mo[:, :, occ], mo[:, :, occ.stop :]
         e = xp.asarray(band_energies(mf))
-        energies = (e[:, :no], e[:, no:])
+        energies = (e[:, occ], e[:, occ.stop :])
         ids = select(o, v, p, xp, energies=energies if weighted else None)
         kernel = xp.empty((len(mo), len(ids), len(ids)), dtype=mo.dtype)
         grams = None
@@ -247,7 +264,7 @@ class Factors:
             if neg != i:
                 kernel[neg] = u.conj()
             del z
-        return cls(mesh, e[:, :no], e[:, no:], o[:, ids], v[:, ids], kernel, xp)
+        return cls(mesh, *energies, o[:, ids], v[:, ids], kernel, xp)
 
     def fft(self, x, inverse=False):
         f = self.xp.fft.ifftn if inverse else self.xp.fft.fftn
@@ -300,12 +317,17 @@ class Factors:
                 b *= rz
         return (-4 / len(ka)) * hermitian(chi)
 
-    def compressed(self, q, nw=32, *, separate=None):
+    def compressed(self, q, nw=32, *, separate=None, head=None):
         """Return logdet energy, amplitude-contracted energy and low-rank F."""
         from .compressed import trace_energy, woodbury
 
         c = self.root(q)
         d, u = self.transitions(q, c)
+        if head is not None:
+            if q != 0 or separate:
+                raise ValueError("Optical column requires the explicit q=0 response")
+            u = self.xp.column_stack((u, self.xp.asarray(head).ravel()))
+            separate = False
         if separate is None:
             separate = self.eo.shape[1] * self.ev.shape[1] > u.shape[1]
         response = None

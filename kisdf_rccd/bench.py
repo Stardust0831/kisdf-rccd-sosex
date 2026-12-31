@@ -69,10 +69,10 @@ def validate(x, nw):
     }
 
 
-def benchmark(mf, n, ratio, nw, methods):
+def benchmark(mf, n, ratio, nw, methods, *, frozen=0):
     start = now()
     with Peak() as build:
-        x = Factors.build(mf, (n,) * 3, ratio * mf.cell.nao, cp)
+        x = Factors.build(mf, (n,) * 3, ratio * mf.cell.nao, cp, frozen=frozen)
     nk, p, no = x.o.shape
     result = {
         "nk": nk,

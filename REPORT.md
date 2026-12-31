@@ -1,3 +1,185 @@
+# Frozen occupied bands and the long-wavelength limit
+
+**Keep the full-valence, Ewald-only defaults for these meshes.** Freezing the Mg semicore worsens cancellation in the 3³ weighted fit. Adding the optical limit of dRPA, the matching finite EXX term and both SOSEX contributions changes the Si 312-point prediction error from −16.39 to −21.87 meV/atom. The optical contribution to SOSEX alone is **+2.10 meV/atom** on 5³. The small uncorrected SOSEX prediction error (−0.016 meV/atom) measures a different quantity.
+
+These are matched V100 calculations with restricted PBE, GTH-PBE, GTH-DZVP, a Γ-centered mesh and two atoms per primitive cell. All correlation energies use the same PBE bands as their reference. The conversion is $1\ \mathrm{Ha/cell}=27211.386/2=13605.693\ \mathrm{meV/atom}$. The [preceding study](#batched-sosex-and-physical-convergence-on-a-tesla-v100) remains below.
+
+## Frozen bands
+
+`Factors.build(..., frozen=f)` excludes bands $0,\ldots,f-1$ at every k before point selection, gap weighting and fitting. The virtual bands still start at the full occupied count. The integer must leave an occupied band. `None` and `0` use the entire determinant. The density, PBE reference and EXX always use every occupied band. In MgO the pseudopotentials leave 10 Mg and 6 O electrons, giving eight occupied bands. On 3³ the first four bands have mean Mg Mulliken populations of 0.987 to 1.015, and the fifth has O s population 0.893 (unit-normalized orbitals). Freezing 4 removes mainly Mg 2s/2p and freezing 5 also excludes the O 2s band. LiH retains Li 1s explicitly. Removing the lowest Si, BN or SiC band is a valence-space sensitivity test.
+
+The [66 measurements](benchmarks/frozen.csv) use a 21³ real-space grid, 104 points, ordinary selection, ordinary or inverse-gap fitting, two shared Laplace times, the full displacement sum and Gram bounds. Here are the **3³ inverse-gap fits**. The condition number is the largest ratio of maximum to minimum **retained** sample-Gram eigenvalues across q at the native relative threshold $10^{-12}$. All energies and bounds below are Ha/cell. `bound0` bounds the omitted shells at radius zero, with no claim about floating-point error.
+
+| Material | Frozen | cond(G) | bound0 | Shell 0 | Other shells | SOSEX | Effective FFT |
+|---|---:|---:|---:|---:|---:|---:|---|
+| MgO | 0 | 1.91e10 | 7.08e10 | 131.7847 | −131.6718 | 0.112855 | FP64 |
+| MgO | 4 | 3.41e10 | 1.55e11 | 143.0047 | −142.9002 | 0.104584 | FP64 |
+| MgO | 5 | 5.45e10 | 6.23e11 | 207.5185 | −207.4461 | 0.072466 | FP64 |
+| LiH | 0 | 3.25e10 | 3.94e7 | 1.2816 | −1.2367 | 0.044878 | FP64 |
+| LiH | 1 | 2.06e10 | 5.01e7 | 1.4876 | −1.4572 | 0.030348 | FP64 |
+| Si | 0 | 2.47e5 | 1193 | 0.14582 | −0.05088 | 0.094946 | FP32 |
+| Si | 1 | 8.20e4 | 726 | 0.08488 | −0.02186 | 0.063026 | FP32 |
+| BN | 0 | 3.72e5 | 1401 | 0.12049 | −0.00631 | 0.11419 | FP32 |
+| BN | 1 | 4.61e5 | 1450 | 0.07236 | 0.00601 | 0.078373 | FP32 |
+| SiC | 0 | 3.05e5 | 448 | 0.10909 | −0.00390 | 0.10519 | FP32 |
+| SiC | 1 | 5.22e5 | 1407 | 0.08792 | −0.01699 | 0.070929 | FP32 |
+
+Across 2³ through 4³ the existing `fft_precision="fp32"` guard fell back to FP64 for 18/18 MgO and 12/12 LiH cases, all matching FP64 exactly. It retained FP32 for all 36 Si, BN and SiC cases, with a maximum absolute change of 0.00338 meV/atom. Freezing reduces the largest shell for some systems while changing the physical correlation energy. For MgO the ratio of the origin shell to total exchange grows from about 1,168 to 2,864 in the table.
+
+## Optical matrix elements
+
+For $N=n^3$ k points and cell volume $\Omega$, the [optical calculation](kisdf_rccd/long_wavelength.py) calls PySCF `get_bands` at $\mathbf k\pm h\hat e$ with the original PBE density. The Bloch Hamiltonian includes the GTH nonlocal projectors, whose derivatives a bare momentum matrix element would miss. The Fourier AO overlap at $G=0$ includes the phase $e^{-i\mathbf q\cdot\mathbf r}$. A real-space image range covering the AO support keeps the phases of noncommensurate displacements. Define
+
+$$
+W_{mj}(\mathbf k,\mathbf q)=\langle u_{m\mathbf k}\mid u_{j,\mathbf k+\mathbf q}\rangle,\qquad
+P_{ia}(\mathbf q)=\sum_{j\ {\rm occ}}W_{ij}(\mathbf q)W_{aj}(\mathbf q)^* .
+$$
+
+Only the left index $i$ is restricted to active occupied bands. Differentiating the occupied projector avoids phase tracking and arbitrary rotations of degenerate shifted orbitals. Orthogonality gives
+
+$$
+D_{ia}^{\hat e}=\langle u_i\mid\partial_{\hat e}u_a\rangle
+=-\partial_{\hat e}P_{ia}
+=\frac{P_{ia}(-h\hat e)-P_{ia}(h\hat e)}{2h}+O(h^2),\qquad
+H_{kia}^{\hat e}=\sqrt{\frac{8\pi}{N\Omega}}\,(D_{ia}^{\hat e})^* .
+$$
+
+For each direction append **one** column $H$ to the ordinary $G\ne0$ Coulomb factor $U$ at zero transfer. Write $A=[U,H]$, $\Delta=\epsilon_a-\epsilon_i$ and $R_\omega=2\Delta/(\Delta^2+\omega^2)$. Then
+
+$$
+\Pi=A^\dagger R_\omega A=
+\begin{pmatrix} C & b \\ b^\dagger & a \end{pmatrix}\succeq0,\qquad
+E_{\rm dRPA}=\frac{1}{2\pi N}\sum_q\int_0^\infty
+\left[\log\det(I+\Pi_q)-{\rm Tr}\,\Pi_q\right]\,d\omega .
+$$
+
+Here $\Pi$ is the negative Coulomb-symmetrized independent-particle response. For $q\ne0$ use the original $U_q$. At $q=0$ the **increment** of the integrand is $\log(1+a-b^\dagger(I+C)^{-1}b)-a$. Dropping $b$ loses the wings. The Schur complement inside the logarithm at zero frequency also gives the static macroscopic dielectric response. The code averages the energies for the Cartesian axes, equivalent to the six signed directions because reversing the column preserves the spectrum. This is a leading spherical quadrature for a cubic missing cell of weight $1/N$. Its equal-volume sphere has radius $(6\pi^2/(N\Omega))^{1/3}$. Only the degree-zero limit is retained throughout that volume. The step $h$ probes the derivative and is independent of the cell radius. Coarse meshes can have strong radial variation.
+
+### Exchange and SOSEX
+
+The baseline is $E_{\rm PBE}-E_{\rm xc}^{\rm PBE}+E_{\rm EXX}^{\rm Ewald}$, with PySCF FFTDF's Ewald treatment of the occupied monopole. For $S(\mathbf q)=N^{-1}\sum_{kij\ {\rm occ}}|W_{ij}(\mathbf k,\mathbf q)|^2$, that monopole corresponds to $S(0)=n_{\rm occ}$. After subtracting it, the remaining finite term is
+
+$$
+\delta E_x=\frac{4\pi}{N\Omega}
+\left\langle \frac{2S(0)-S(h\hat e)-S(-h\hat e)}{2h^2} \right\rangle_{\hat e}.
+$$
+
+The code computes the central overlap with the same Fourier integrals. It adds this **positive curvature term only once** and leaves the Ewald probe intact. Adding a second Madelung shift would count the monopole twice. The occupied overlap includes leakage outside the finite virtual basis, so replacing its curvature by a truncated virtual sum would change the approximation. With frozen bands this reference still uses all occupied pairs.
+
+For $T_q=-F_qF_q^\dagger$, SOSEX is $\sum_q {\rm Tr}(F_q^\dagger K_q F_q)/(2N)$. Recomputing $F_0$ with the optical column changes the amplitude contribution. The exchanged momentum $-k-l-q$ also vanishes for $l=-k-q$ at **every** direct transfer. Let $X$ denote $H$ transformed to time-reversed virtuals using the AO overlap, allowing complex, independently rotated bands at $k$ and $-k$. In this convention
+
+$$
+\delta K_{kia,ljb}(q)=\frac12\,\delta_{l,-k-q}
+\left\langle X_{kib}^{\hat e} (X_{lja}^{\hat e})^* \right\rangle_{\hat e}.
+$$
+
+The half removes the direct spin factor. The implementation contracts the paired blocks without materializing a dense exchange matrix. At simultaneous zero transfers it averages the two directions independently. The reported $\delta T$ column holds the change at fixed bare $K$, and $\delta K$ uses the updated amplitudes. The sum includes their mixed term. This local quadrature and the compressed amplitudes are approximations.
+
+## Direction and step checks
+
+The [step sweep](benchmarks/q0_steps.csv) recomputes both the head-only integral and the Schur complement for the 156-point fit, with 32 frequencies. At $h=10^{-3}\ {\rm bohr}^{-1}$ the table gives the indirect gap on that mesh, $\epsilon_M(0)$, and energy increments in meV/atom. The final column is the absolute dRPA change upon halving $h$. The body diagonal uses the linear combination $(H_x+H_y+H_z)/\sqrt 3$.
+
+| Material | Mesh | Gap (eV) | Dielectric | Head only | With wings | [111] minus axes | Step change |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Si | 2³ | 0.656 | 49.75 | −2126.52 | −2137.00 | +0.0060 | 0.178 |
+| Si | 5³ | 0.636 | 17.03 | −41.08 | −41.71 | +0.0003 | 0.0024 |
+| LiH | 3³ | 6.028 | 3.18 | −25.66 | −28.70 | +0.0001 | 0.0003 |
+| BN | 3³ | 5.605 | 5.82 | −127.14 | −132.08 | −0.0006 | 0.0013 |
+| SiC | 3³ | 2.466 | 11.24 | −198.69 | −202.51 | +0.0051 | 0.0046 |
+| MgO | 3³ | 4.223 | 3.95 | −49.65 | −53.72 | +0.0811 | 0.0006 |
+
+The Schur-complement increments agree with the full augmented log determinant to within 1.12e−16 Ha/cell across these six cases. From 0.002 to 0.001 to 0.0005 inverse bohr the dRPA changes shrink by a factor of about four. On 5³ Si the two successive EXX changes are 0.0081 and 0.0021 meV/atom. The large Si 2³ dielectric response and its variation with k sampling survive step refinement. A stable derivative can still be a poor estimate of the average over a large reciprocal-space cell.
+
+## Si energy convergence
+
+All [52 full-mesh energies](benchmarks/q0.csv) use 32 frequencies and a 1% singular-value threshold on the compressed SOSEX factors. The Si series use 25³ real-space grids, 156 points with inverse-gap fitting or 312 ordinary points, and no frozen bands. Both fits share the same newly converged reference at each volume and mesh. Here and below the uncorrected reference includes Ewald EXX. In the CSV, `rest_ha` is the PBE energy minus PBE exchange-correlation. The four `delta_` columns are additive in Ha/cell.
+
+At $a=5.44$ Å, the 312-point shifts in meV/atom are as follows. The last two columns are the signed distances from **each series' own** 4³,5³ intercept in $1/N$. These are extrapolation diagnostics. No infinite-mesh energy was measured.
+
+| Mesh | EXX | dRPA | SOSEX from T | SOSEX from K | Bare distance | Full distance |
+|---|---:|---:|---:|---:|---:|---:|
+| 2³ | +2797.79 | −2136.99 | −2.835 | +75.285 | +1014.08 | +1752.25 |
+| 3³ | +504.20 | −352.00 | +0.423 | +9.776 | +247.87 | +415.18 |
+| 4³ | +158.16 | −102.93 | +0.582 | +3.355 | +85.15 | +149.25 |
+| 5³ | +67.51 | −41.71 | +0.450 | +1.653 | +43.60 | +76.41 |
+
+The 4³,5³ intercept changes from −7.791757 to −7.792118 Ha/cell. Using 3³,4³,5³ instead gives −7.793167 and −7.794000. The measured 4³ to 5³ change grows from −41.55 to −72.83 meV/atom. At 5³ the 156-point SOSEX shift is +2.082 meV/atom. Even the amplitude change alone exceeds 0.1 meV/atom.
+
+The [prediction table](benchmarks/q0_predictions.csv) uses $x_n=1/n^3$ and $\widehat E_5=E_4+(E_4-E_3)(x_5-x_4)/(x_4-x_3)$. Each entry is prediction minus measurement in meV/atom. A mesh-independent coefficient times $1/N$ cancels exactly. Here the occupied curvature and the screened response themselves change with the mesh.
+
+| Fit | Added terms | EXX | Rest | dRPA | SOSEX | Total |
+|---|---|---:|---:|---:|---:|---:|
+| 312 | None | −17.369 | −11.273 | +12.267 | −0.016 | **−16.391** |
+| 312 | dRPA | −17.369 | −11.273 | +39.752 | −0.016 | +11.094 |
+| 312 | EXX, dRPA | −49.935 | −11.273 | +39.752 | −0.016 | −21.472 |
+| 312 | All | −49.935 | −11.273 | +39.752 | −0.412 | **−21.868** |
+| 156 | None | −17.369 | −11.273 | +12.132 | +0.159 | −16.351 |
+| 156 | dRPA | −17.369 | −11.273 | +39.617 | +0.159 | +11.134 |
+| 156 | EXX, dRPA | −49.935 | −11.273 | +39.617 | +0.159 | −21.432 |
+| 156 | All | −49.935 | −11.273 | +39.617 | −0.214 | −21.805 |
+
+Adding just dRPA reduces the magnitude of the total error here through cancellation, while the dRPA component gets worse. The change in the SOSEX residual for 312 points is −0.396 meV/atom. The magnitude of both the correction and its prediction error rules out the proposed 0.1 meV/atom threshold in this model.
+
+### Five-volume EOS
+
+[Third-order Birch–Murnaghan fits](benchmarks/q0_eos.csv) use $a=5.350,5.395,5.440,5.530,5.620$ Å and $V=a^3/4$. Extrapolations fit the intercept of the energy at each volume before fitting the EOS. Entries are uncorrected → all three terms, with lattice constants in Å and bulk moduli in GPa.
+
+| Mesh | 156 a₀ | 312 a₀ | 156 B₀ | 312 B₀ |
+|---|---:|---:|---:|---:|
+| 3³ | 5.49326 → 5.49729 | 5.49314 → 5.49700 | 97.488 → 100.159 | 97.938 → 100.604 |
+| 4³ | 5.47071 → 5.47325 | 5.47146 → 5.47395 | 98.421 → 98.691 | 98.410 → 98.741 |
+| 5³ | 5.46296 → 5.46431 | 5.46518 → 5.46652 | 98.572 → 98.527 | 98.159 → 98.203 |
+| 3³,4³,5³ | 5.45435 → 5.45477 | 5.45659 → 5.45705 | 100.092 → 99.432 | 98.479 → 97.807 |
+| 4³,5³ | 5.45473 → 5.45475 | 5.45847 → 5.45851 | 99.562 → 99.358 | 97.893 → 97.668 |
+
+The 312-point 4³ to 5³ lattice change grows in magnitude from 0.00628 to 0.00743 Å and the bulk-modulus change from 0.251 to 0.537 GPa. For 156 points the extrapolated lattice constants from the two mesh windows agree more closely after correction, but the 5³ lattice remains about 0.0096 Å above the corrected two-mesh intercept. The dRPA-only 2³ series decreases throughout the sampled interval for both fits. Empty fields with `bracketed=False` mark the absence of a fitted minimum there.
+
+### Other crystals
+
+On the same four structures as the [material study](#four-materials) below, the 156-point inverse-gap fits use 21³ grids. Here $2^3,3^3$ predict $4^3$ and the last columns show the directly measured $E_4-E_3$, all in meV/atom.
+
+| Crystal | Bare error | dRPA only | EXX and dRPA | All | Bare change | Full change |
+|---|---:|---:|---:|---:|---:|---:|
+| LiH | −110.15 | +48.87 | −165.49 | −185.69 | +66.75 | +30.31 |
+| BN | −107.74 | −40.65 | −137.61 | −138.73 | −82.52 | −195.82 |
+| SiC | −63.70 | +46.40 | −94.41 | −97.40 | −131.08 | −239.01 |
+| MgO | −108.76 | −69.04 | −131.61 | −134.08 | +90.30 | +7.47 |
+
+For LiH and MgO the adjacent-mesh difference shrinks even as the prediction error grows. The tests do not support a universal improvement. The coarse Γ-centered k quadrature, regular part of the reference, finite basis, fit and approximate SOSEX remain sources of error. Retain the correction as an opt-in diagnostic.
+
+## Verification and reproduction
+
+The V100 run passed **73 tests with zero skips** and both Ruff checks. [Independent tests](tests/test_long_wavelength.py) compare a frozen LiH GTH-SZV two-k mesh with one active occupied and one virtual per k directly to PySCF FFTDF four-index integrals. Both CPU and CUDA satisfy an absolute tolerance of $10^{-13}$ Ha for direct, compressed, convolution and SOSEX energies at fixed integrals. This small space is fully spanned. Large ISDF, Nyström, Galerkin and rank-truncated results retain their respective approximation errors. A separate GDF test uses PySCF KMP2 and KRPA with the same frozen bands. Tests also cover the Fourier overlap at zero shift, step convergence, cubic symmetry, Hermitian positive semidefinite response, dense exchange at complex momenta and simultaneous freezing and optical correction.
+
+The [baseline comparison](benchmarks/compatibility.py) imports a separate archive of `f018c4e`. On Si 2³ GTH-DZVP, both ordinary and inverse-gap fits matched byte for byte on NumPy and CuPy separately for orbital factors, kernels, convolution cores, shells and per-q compressed energy outputs with `frozen=0, q0=False`. The run used 32 points for arrays and 104 points for the energy scan. To repeat, extract `git archive --prefix=baseline/ f018c4e kisdf_rccd` into a separate directory on `PYTHONPATH` and run `python -m benchmarks.compatibility`.
+
+Use `python -m kisdf_rccd.eos 5.44 5 6 0 0.01 25 --weighted-fit --q0` for a corrected 156-point Si calculation. Add `--frozen 1` for a different active space. The [scan](kisdf_rccd/scan.py) returns the EXX shift separately for callers that assemble their own reference. The [optical benchmark](benchmarks/long_wavelength.py) stores one matched PBE reference per case. Use a fresh data directory when changing physical settings. With a GPU allocation, run the following from the repository root.
+
+```sh
+for case_id in $(seq 0 19)
+do
+    python -m benchmarks.long_wavelength "$case_id" --points 156 312
+done
+for case_id in $(seq 20 31)
+do
+    python -m benchmarks.long_wavelength "$case_id" --points 156
+done
+for case_id in 0 15 24 25 26 27
+do
+    python -m benchmarks.long_wavelength "$case_id" --steps 0.001 0.002 0.0005 --diagnose
+done
+for material in Si MgO BN SiC LiH
+do
+    for n in 2 3 4
+    do
+        python -m benchmarks.frozen "$material" "$n"
+    done
+done
+python -m benchmarks.collect_limits data
+```
+
+---
+
 # Batched SOSEX and physical convergence on a Tesla V100
 
 On Si 5³/104, batching cuts the FP64 post-fit time from 49.30 to 28.40 s (**1.736×**). On 4³/104 the FP64 total increases by 4.2%. **Time reversal alone cannot halve the displacement sum.** Exact pairing requires a stronger verified condition. **Keep FP64 for MgO**, where opposing shells (`+131.785` and `−131.672 Ha/cell`) are three orders of magnitude larger than their sum (`+0.113 Ha/cell`), causing `complex64` FFT roundoff to blow up. For Si, halving the fit to 156 weighted points preserves the shape of each finite-mesh EOS within 0.742 meV/atom while leaving the 5³ prediction error near −16.4 meV/atom.
@@ -145,7 +327,7 @@ The [component data](benchmarks/si_finite_size.csv) include 2³ for context. Err
 | 312 uniform | −17.36874 | −11.27330 | −28.64204 | +12.26732 | −0.01607 | −16.39080 |
 | 156 weighted | −17.36874 | −11.27330 | −28.64204 | +12.13221 | +0.15905 | −16.35078 |
 
-**Long-wavelength terms.** The residual changes by just 0.040 meV/atom between fits. In a gapped solid the independent-particle response head scales as $`q^2`$ and its wings as $`q`$, giving finite, direction-dependent terms after Coulomb symmetrization. A constant missing-cell correction $`c/N_k`$ cancels identically in the predictor above. A quantitative correction study would need direction-resolved small-$`q`$ matrix elements, integration over the missing cell, separate exchange and orbital-convergence checks, and validation on a finer mesh. The 12.267 meV/atom dRPA discrepancy warrants such a test, whereas the 0.016 meV/atom SOSEX discrepancy is already tiny on this criterion.
+**Long-wavelength terms.** The original residual changes by just 0.040 meV/atom between fits. A constant missing-cell correction proportional to the inverse k-point count cancels identically in this predictor. The [new directional study](#si-energy-convergence) above tests how the coefficient varies across meshes, including both exchange channels.
 
 The [Birch–Murnaghan fits](benchmarks/si_eos_fits.csv) use a cubic in $`V^{-2/3}`$ with $`V=a^3/4`$. For the last two rows we extrapolate each volume in $`1/N_k`$ before fitting. Energy errors are maximum absolute differences over the five volumes in meV/atom; shape error subtracts each series' value at 5.44 Å.
 
