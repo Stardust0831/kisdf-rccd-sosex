@@ -99,7 +99,34 @@ def spin_components(t, b, k, nalpha, xp=np):
     return same, opposite
 
 
-def molecular(mf):
+def frozen_count(frozen, counts):
+    """Remove a common core, allowing one empty spin but no frozen virtuals."""
+    if frozen is None:
+        frozen = 0
+    if (
+        isinstance(frozen, (bool, np.bool_))
+        or not isinstance(frozen, (int, np.integer))
+        or not 0 <= frozen <= min(counts)
+        or frozen == max(counts)
+    ):
+        raise ValueError("frozen must be an integer leaving active occupied orbitals")
+    return int(frozen)
+
+
+def molecular_orbitals(mf, frozen):
+    """Yield active occupied and virtual energies and coefficients per spin."""
+    occ = np.atleast_2d(mf.mo_occ)
+    mult = 2 if len(occ) == 1 else 1
+    if len(occ) > 2 or not np.all((occ == mult) | (occ == 0)):
+        raise ValueError("Expected integer RHF/RKS or UHF/UKS occupations")
+    core = frozen_count(frozen, np.count_nonzero(occ, axis=1))
+    coeff = np.asarray(mf.mo_coeff).reshape(len(occ), -1, occ.shape[1])
+    for c, e, n in zip(coeff, np.atleast_2d(mf.mo_energy), occ, strict=True):
+        i, a = np.flatnonzero(n == mult)[core:], n == 0
+        yield e[i], e[a], c[:, i], c[:, a]
+
+
+def molecular(mf, *, frozen=0):
     """Return Delta, B, K for real RHF/RKS or UHF/UKS orbitals.
 
     Unrestricted transitions are ordered (spin, i, a) with alpha first.
@@ -107,16 +134,11 @@ def molecular(mf):
     """
     from pyscf import ao2mo
 
-    occ = np.atleast_2d(mf.mo_occ)
-    mult = 2 if len(occ) == 1 else 1
-    if len(occ) > 2 or not np.all((occ == mult) | (occ == 0)):
-        raise ValueError("Expected integer RHF/RKS or UHF/UKS occupations")
-    coeff = np.asarray(mf.mo_coeff).reshape(len(occ), -1, occ.shape[1])
     gaps, pairs = [], []
-    for c, e, n in zip(coeff, np.atleast_2d(mf.mo_energy), occ, strict=True):
-        o, v = c[:, n == mult], c[:, n == 0]
-        gaps.append((e[n == 0] - e[n == mult, None]).ravel())
+    for eo, ev, o, v in molecular_orbitals(mf, frozen):
+        gaps.append((ev - eo[:, None]).ravel())
         pairs.append((o, v))
+    mult = 2 if len(pairs) == 1 else 1
     gap = np.concatenate(gaps)
     b = np.empty((len(gap), len(gap)))
     k = np.zeros_like(b)

@@ -48,7 +48,7 @@ def solve(x, q, method, nw):
 
 def validate(x, nw):
     errors = []
-    for q in range(len(x.o)):
+    for q in range(len(x.kernel)):
         d, u = x.transitions(q)
         b = u @ u.conj().T
         k = x.dense_exchange(q)
@@ -69,15 +69,15 @@ def validate(x, nw):
     }
 
 
-def benchmark(mf, n, ratio, nw, methods):
+def benchmark(mf, n, ratio, nw, methods, *, frozen=0):
     start = now()
     with Peak() as build:
-        x = Factors.build(mf, (n,) * 3, ratio * mf.cell.nao, cp)
-    nk, p, no = x.o.shape
+        x = Factors.build(mf, (n,) * 3, ratio * mf.cell.nao, cp, frozen=frozen)
+    nk, p, _ = x.kernel.shape
     result = {
         "nk": nk,
         "p": p,
-        "nov": nk * no * x.ev.shape[1],
+        "nov": x.nph,
         "nw": nw,
         "grid": int(mf.cell.mesh[0]),
         "build_s": now() - start,

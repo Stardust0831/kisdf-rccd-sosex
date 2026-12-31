@@ -31,7 +31,7 @@ def norms(a, name):
     return {name + "_max": float(abs(a).max()), name + "_fro": float(cp.linalg.norm(a))}
 
 
-def build(mf, mesh, p, weighted_fit, cutoff):
+def build(mf, mesh, p, weighted_fit, cutoff, *, frozen=0):
     # Inspect the actual sample Gram, including the FFT cross-Gram path.
     fit = []
     interpolate = isdf._interpolate
@@ -45,7 +45,9 @@ def build(mf, mesh, p, weighted_fit, cutoff):
         return cross @ ((u[:, keep] / w[keep]) @ u[:, keep].conj().T)
 
     with patch.object(isdf, "_interpolate", observe):
-        x = isdf.Factors.build(mf, mesh, p, cp, weighted_fit=weighted_fit)
+        x = isdf.Factors.build(
+            mf, mesh, p, cp, weighted_fit=weighted_fit, frozen=frozen
+        )
     negative = x.diff[0]
     reps = np.flatnonzero(np.arange(len(negative)) <= negative)
     by_q = dict(zip(reps, fit, strict=True))

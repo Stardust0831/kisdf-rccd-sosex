@@ -1,11 +1,11 @@
-"""Periodic occupied-virtual ISDF on an ordered Gamma-centered PySCF mesh."""
+"""Occupied-virtual ISDF for molecules and ordered Gamma-centered meshes."""
 
 from functools import cached_property
 
 import numpy as np
 from pyscf.pbc import tools
 
-from .direct import hermitian
+from .direct import frozen_count, hermitian, molecular_orbitals
 
 
 def differences(mesh):
@@ -20,6 +20,32 @@ def shift(mesh, k, q):
     return np.ravel_multi_index(
         tuple(a + b for a, b in zip(points, step, strict=True)), mesh, mode="wrap"
     )
+
+
+def _occupied_slices(mf, frozen):
+    """Use each spin's original occupancy as the start of its virtual space."""
+    occ = np.asarray(mf.mo_occ)
+    mult = 2 if occ.ndim == 2 else 1
+    if mult == 2:
+        occ = occ[None]
+    counts = np.count_nonzero(occ[:, 0], axis=-1)
+    expected = np.arange(occ.shape[-1]) < counts[:, None, None]
+    if (
+        len(counts) * mult != 2
+        or mult * counts.sum() != mf.cell.nelectron
+        or not np.array_equal(occ, np.broadcast_to(mult * expected, occ.shape))
+    ):
+        raise ValueError("Need integer, constant occupied bands per spin at every k")
+    core = frozen_count(frozen, counts)
+    return tuple(slice(core, int(n)) for n in counts)
+
+
+def active_occupied(mf, frozen=0):
+    """Occupied slice for restricted FFTDF, GDF and optical-limit references."""
+    bands = _occupied_slices(mf, frozen)
+    if len(bands) != 1:
+        raise ValueError("Need a restricted determinant at every k")
+    return bands[0]
 
 
 def band_energies(mf):
@@ -207,6 +233,65 @@ def project(cell, coords, z, q, xp):
     return hermitian((freq.conj() * coul) @ freq.T) * (cell.vol / ng**2)
 
 
+def _select_active(data, p, xp, weighted):
+    active = [(o, v, (eo, ev)) for eo, ev, o, v in data if o.shape[-1] and v.shape[-1]]
+    if not active:
+        raise ValueError("Empty occupied-virtual product space")
+    ids = _pivots(
+        [_features(o, v, xp, en if weighted else None) for o, v, en in active], p, xp
+    )
+    return active, ids
+
+
+def _selected(data, ids):
+    selected = [(eo, ev, o[:, ids], v[:, ids]) for eo, ev, o, v in data]
+    return tuple(zip(*selected, strict=True)) if len(data) == 2 else selected[0]
+
+
+def _molecular_fit(cls, mf, p, xp, weighted, weighted_fit, frozen):
+    """Fit real molecular OV products on atom-centered points at Gamma.
+
+    Project the Coulomb operator with PySCF J builds on interpolation
+    densities in the AO basis, without forming the dense OV interaction.
+    """
+    from pyscf import dft, scf
+
+    orbitals = list(molecular_orbitals(mf, frozen))
+    grid = dft.gen_grid.Grids(mf.mol)
+    grid.level = 0
+    ao = xp.asarray(dft.numint.eval_ao(mf.mol, grid.build().coords))
+    data = [
+        (
+            xp.asarray(eo[None]),
+            xp.asarray(ev[None]),
+            (ao @ xp.asarray(o))[None],
+            (ao @ xp.asarray(v))[None],
+        )
+        for eo, ev, o, v in orbitals
+    ]
+    active, ids = _select_active(data, p, xp, weighted)
+    pairs = xp.concatenate([_pairs(o, v, [0], ids) for o, v, _ in active], axis=1)
+    if weighted_fit:
+        weights = 1 / xp.sqrt(
+            xp.concatenate([_gaps(en, [0], xp) for _, _, en in active])
+        )
+        inverse = xp.linalg.pinv(pairs * weights, rcond=1e-6) * weights[:, None]
+    else:
+        inverse = xp.linalg.pinv(pairs, rcond=1e-6)
+    if xp is not np:
+        inverse = inverse.get()
+    dm = np.zeros((len(ids), mf.mol.nao, mf.mol.nao))
+    start = 0
+    for eo, ev, o, v in orbitals:
+        stop = start + len(eo) * len(ev)
+        block = inverse[start:stop].T.reshape(len(ids), len(eo), len(ev))
+        dm += o @ block @ v.T
+        start = stop
+    j, _ = scf.hf.get_jk(mf.mol, dm, hermi=0, with_k=False)
+    kernel = hermitian(np.einsum("pij,qij->pq", dm, j))
+    return cls((1, 1, 1), *_selected(data, ids), xp.asarray(kernel[None]), xp)
+
+
 class Factors:
     """Shared transfer kernels and orbital data, optionally in (alpha,beta) pairs.
 
@@ -255,26 +340,21 @@ class Factors:
         return differences(self.mesh)
 
     @classmethod
-    def build(cls, mf, mesh, p, xp=np, *, weighted=False, weighted_fit=False):
-        """Use inverse gaps in point selection and/or the fit independently."""
+    def build(cls, mf, mesh, p, xp=np, *, weighted=False, weighted_fit=False, frozen=0):
+        """Freeze the lowest occupied bands before point selection and fitting.
+
+        Inverse gaps can weight point selection and the fit independently.
+        """
+        if not hasattr(mf, "cell"):
+            if tuple(mesh) != (1, 1, 1):
+                raise ValueError("Molecular orbitals require a (1, 1, 1) mesh")
+            return _molecular_fit(cls, mf, p, xp, weighted, weighted_fit, frozen)
+        mf = mf.to_kscf()
         cell = mf.cell
         if not np.allclose(cell.make_kpts(mesh), mf.kpts, rtol=0, atol=1e-9):
             raise ValueError("Expected an ordered Gamma-centered PySCF grid")
-        occ = np.asarray(mf.mo_occ)
-        unrestricted = occ.ndim == 3
-        if not unrestricted:
-            occ = occ[None]
-        mult = 1 if unrestricted else 2
-        counts = np.count_nonzero(occ[:, 0], axis=-1)
-        expected = np.arange(occ.shape[-1]) < counts[:, None, None]
-        if (
-            len(counts) * mult != 2
-            or mult * counts.sum() != cell.nelectron
-            or not np.array_equal(occ, np.broadcast_to(mult * expected, occ.shape))
-        ):
-            raise ValueError(
-                "Need integer, constant occupied bands per spin at every k"
-            )
+        bands = _occupied_slices(mf, frozen)
+        unrestricted = len(bands) == 2
         coords = cell.get_uniform_grids()
         k = np.arange(len(mf.kpts))
         negative = np.ravel_multi_index(
@@ -285,28 +365,21 @@ class Factors:
         # Keep the actual MO rotations at both k points.
         ao = cell.eval_gto("PBCGTOval", coords, kpts=np.asarray(mf.kpts)[transfers])
         basis = xp.asarray(np.asarray(ao))
-        coeff = xp.asarray(mf.mo_coeff).reshape(*occ.shape[:2], -1, occ.shape[-1])
-        e = xp.asarray(band_energies(mf)).reshape(occ.shape)
+        e = xp.asarray(band_energies(mf)).reshape(len(bands), len(k), -1)
+        coeff = xp.asarray(mf.mo_coeff).reshape(*e.shape[:2], -1, e.shape[-1])
         other = np.flatnonzero(transfers < negative[transfers])
         partners = negative[transfers[other]]
         data = []
-        for c, eps, no in zip(coeff, e, counts, strict=True):
+        for c, eps, occ in zip(coeff, e, bands, strict=True):
             mo = xp.empty((len(k), len(coords), coeff.shape[-1]), dtype=complex)
             mo[transfers] = basis @ c[transfers]
             if len(other):
                 mo[partners] = basis[other].conj() @ c[partners]
-            data.append((eps[:, :no], eps[:, no:], mo[:, :, :no], mo[:, :, no:]))
+            data.append(
+                (eps[:, occ], eps[:, occ.stop :], mo[:, :, occ], mo[:, :, occ.stop :])
+            )
         del ao, basis
-        active = [
-            (o, v, (eo, ev)) for eo, ev, o, v in data if o.shape[-1] and v.shape[-1]
-        ]
-        if not active:
-            raise ValueError("Empty occupied-virtual product space")
-        ids = _pivots(
-            [_features(o, v, xp, en if weighted else None) for o, v, en in active],
-            p,
-            xp,
-        )
+        active, ids = _select_active(data, p, xp, weighted)
         kernel = xp.empty((len(k), len(ids), len(ids)), dtype=complex)
         pair_bytes = sum(o.nbytes * v.shape[-1] for o, v, _ in active)
         small = unrestricted and pair_bytes <= 64 << 20
@@ -347,9 +420,7 @@ class Factors:
             if neg != i:
                 kernel[neg] = u.conj()
             del z
-        selected = [(eo, ev, o[:, ids], v[:, ids]) for eo, ev, o, v in data]
-        args = tuple(zip(*selected, strict=True)) if unrestricted else selected[0]
-        return cls(mesh, *args, kernel, xp)
+        return cls(mesh, *_selected(data, ids), kernel, xp)
 
     def fft(self, x, inverse=False):
         f = self.xp.fft.ifftn if inverse else self.xp.fft.fftn
@@ -412,12 +483,17 @@ class Factors:
                 b *= rz
         return (-2 * self.degeneracy / len(ka)) * hermitian(chi)
 
-    def compressed(self, q, nw=32, *, separate=None):
+    def compressed(self, q, nw=32, *, separate=None, head=None):
         """Return logdet energy, amplitude-contracted energy and low-rank F."""
         from .compressed import trace_energy, woodbury
 
         c = self.root(q)
         d, u = self.transitions(q, c)
+        if head is not None:
+            if q != 0 or separate:
+                raise ValueError("Optical column requires the explicit q=0 response")
+            u = self.xp.column_stack((u, self.xp.asarray(head).ravel()))
+            separate = False
         if separate is None:
             separate = self.nph > len(self.kernel) * u.shape[1]
         response = None

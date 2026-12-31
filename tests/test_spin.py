@@ -103,6 +103,37 @@ def compact(x, nodes):
     return np.array([np.mean([b.energy for b in blocks]), float(shells.sum())])
 
 
+def test_frozen_open_shell():
+    # Five minimal-basis orbitals, three alpha and two beta occupations.
+    mol = gto.M(
+        atom="H 0 0 0; H .8 0 0; H 0 1 0; H 0 0 1.2; H 1 1 .7",
+        basis="sto-3g",
+        spin=1,
+        verbose=0,
+    )
+    mf = scf.UHF(mol)
+    rng = np.random.default_rng(31)
+    orth = np.linalg.cholesky(mf.get_ovlp()).T
+    mf.mo_coeff = np.array(
+        [
+            np.linalg.solve(orth, np.linalg.qr(rng.normal(size=(5, 5)))[0])
+            for _ in range(2)
+        ]
+    )
+    mf.mo_occ = np.array([[1, 1, 1, 0, 0], [1, 1, 0, 0, 0]])
+    mf.mo_energy = np.tile(np.arange(5.0), (2, 1))
+    d, b, k = molecular(mf)
+    # Drop two alpha and three beta core excitations from the full ERIs.
+    keep = [2, 3, 4, 5, 9, 10, 11]
+    sub = np.ix_(keep, keep)
+    ref = solve(d[keep], b[sub], k[sub])
+    np.testing.assert_allclose(solve(*molecular(mf, frozen=1)), ref, atol=1e-13, rtol=0)
+    x = Factors.build(mf, (1, 1, 1), 7, frozen=1, weighted=True, weighted_fit=True)
+    assert [c.o.shape[-1] for c in x.channels] == [2, 1]
+    np.testing.assert_allclose(dense(x), ref, atol=1e-13, rtol=0)
+    np.testing.assert_allclose(compact(x, [0.0]), ref, atol=1e-13, rtol=0)
+
+
 @pytest.mark.slow
 @pytest.mark.parametrize("name", ["LiH", "Si"])
 def test_restricted_crystal(name):
@@ -160,6 +191,12 @@ def test_periodic_uks(hydrogen_cell):
         < 1e-13
     )
     assert abs(sosex_local.exchange(x, cores, nodes, radius=1) - dense(x)[1]) < 1e-13
+    mf, mesh = hydrogen_cell
+    frozen = Factors.build(mf, mesh, 4, frozen=1)
+    assert [c.o.shape[-1] for c in frozen.channels] == [1, 0]
+    np.testing.assert_allclose(
+        compact(frozen, [0.0]), dense(frozen), rtol=0, atol=1e-13
+    )
 
 
 @pytest.mark.gpu
