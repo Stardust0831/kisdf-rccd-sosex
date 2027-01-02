@@ -1,7 +1,7 @@
 """Constrained RPA on k-ISDF factors, in atomic units.
 
-Weights are diagonal band populations of an orthogonal projector. This is
-weighted cRPA for entangled bands, exact transition exclusion for a window.
+Use projector eigenvalues within each degenerate band manifold, or exact
+transition exclusion for a band window.
 Use the same local AO coefficients in Factors.build(targets=...) and
 LocalSpace.from_mf. Orbital arrays use each spin's occupied-then-virtual order.
 """
@@ -13,7 +13,7 @@ import numpy as np
 
 from .compressed import frequencies, log_integrand
 from .direct import frozen_count, hermitian
-from .isdf import Factors, shift
+from .isdf import Factors, host, negative_indices, shift
 
 
 def band_window(x, window):
@@ -31,9 +31,54 @@ def band_window(x, window):
     return tuple(out)
 
 
+@dataclass(frozen=True)
+class BandWeights:
+    """Spin populations and the matching changes of basis in degenerate bands."""
+
+    populations: tuple
+    rotations: tuple
+
+    def __getitem__(self, spin):
+        return self.populations[spin]
+
+    def __len__(self):
+        return len(self.populations)
+
+    def rotate(self, spin, orbitals, energies, xp=np):
+        """Return orbital samples and energies in the projector eigenbasis."""
+        blocks = self.rotations[spin]
+        if not blocks:
+            return orbitals, energies
+        values = orbitals.astype(xp.result_type(orbitals, blocks[0][2].dtype))
+        eps = energies.copy()
+        for k, indices, u in blocks:
+            values[k][:, indices] = orbitals[k][:, indices] @ xp.asarray(u)
+            eps[k, indices] = eps[k, indices].mean()
+        return values, eps
+
+
+def _projector(b, energies, occupations, order):
+    prob = np.take_along_axis((abs(b) ** 2).sum(axis=2), order, axis=1)
+    rotations = []
+    for k, bands in enumerate(order):
+        e, occ = energies[k, bands], occupations[k, bands]
+        idx = np.lexsort((e, occ))
+        split = (np.diff(occ[idx]) != 0) | (np.diff(e[idx]) > 1e-9)
+        for group in np.split(idx, np.flatnonzero(split) + 1):
+            if len(group) < 2:
+                continue
+            block = b[k, bands[group]]
+            prob[k, group], u = np.linalg.eigh(block @ block.conj().T)
+            rotations.append((k, group, u))
+    if prob.max() > 1 + 1e-8:
+        raise ValueError("Invalid projector weights")
+    prob[abs(prob - 1) < 1e-12] = 1
+    return prob.clip(0, 1), rotations
+
+
 def _weights(x, weights):
     out = []
-    for ch, w in zip(x.channels, weights, strict=True):
+    for spin, (ch, w) in enumerate(zip(x.channels, weights, strict=True)):
         w = x.xp.asarray(w)
         no = ch.eo.shape[-1]
         if (
@@ -43,6 +88,23 @@ def _weights(x, weights):
         ):
             raise ValueError("Expected per-spin band weights[k,n] in [0,1]")
         if no and ch.ev.shape[-1]:
+            if isinstance(weights, BandWeights) and weights.rotations[spin]:
+                mo, e = weights.rotate(
+                    spin,
+                    x.xp.concatenate((ch.o, ch.v), axis=2),
+                    x.xp.concatenate((ch.eo, ch.ev), axis=1),
+                    x.xp,
+                )
+                ch = Factors(
+                    ch.mesh,
+                    e[:, :no],
+                    e[:, no:],
+                    mo[:, :, :no],
+                    mo[:, :, no:],
+                    ch.kernel,
+                    ch.xp,
+                    degeneracy=ch.degeneracy,
+                )
             out.append((ch, w[:, :no], w[:, no:]))
     return out
 
@@ -74,18 +136,14 @@ def _check_frequency(omega):
         raise ValueError("Expected a finite nonnegative imaginary frequency")
 
 
-class Block:
-    """One momentum transfer. Reuse its Coulomb root for every frequency.
+class _Response:
+    """Directed transitions for a fixed momentum and Coulomb root."""
 
-    separate=True uses the repository's separable resolvent without a
-    particle-hole table. Otherwise evaluate the weighted transition Gram.
-    """
-
-    def __init__(self, x, q, weights, *, separate=False):
+    def __init__(self, x, q, channels, c, separate):
         self.x, self.q, self.xp = x, q, x.xp
-        self.channels = _weights(x, weights)
+        self.channels = channels
         self.ka = shift(x.mesh, np.arange(len(x.kernel)), q)
-        self.c = x.root(q)
+        self.c = c
         self.separate = separate
         self.bare = all(
             bool(self.xp.all(h == 1) & self.xp.all(a == 1)) for _, h, a in self.channels
@@ -93,11 +151,16 @@ class Block:
 
     @cached_property
     def transitions(self):
-        d, u = self.x.transitions(self.q, self.c)
+        if not self.channels:
+            empty = self.xp.empty(0)
+            return empty, self.c[:0], empty
+        d, u = zip(
+            *(ch.transitions(self.q, self.c) for ch, _, _ in self.channels), strict=True
+        )
         keep = self.xp.concatenate(
             [(h[:, :, None] * a[self.ka, None, :]).ravel() for _, h, a in self.channels]
         )
-        return d, u, keep
+        return self.xp.concatenate(d), self.xp.concatenate(u), keep
 
     def _separate(self, omega, part):
         chi = 0
@@ -119,6 +182,8 @@ class Block:
     def pi(self, omega=0.0, part="rest"):
         """Positive response in the Coulomb root basis."""
         _check_frequency(omega)
+        if not self.channels:
+            return self.xp.zeros_like(self.c)
         if self.separate:
             return self._separate(omega, part)
         d, u, keep = self.transitions
@@ -131,11 +196,18 @@ class Block:
             raise ValueError("Expected full, active or rest polarization")
         return hermitian(u.conj().T @ ((2 * d[:, None]) * r))
 
-    def _chol(self, omega, part):
-        return self.xp.linalg.cholesky(self.xp.eye(len(self.c)) + self.pi(omega, part))
+    def _chol(self, omega, part, reverse=None):
+        pi = self.pi(omega, part)
+        if reverse is self:
+            pi = pi.real
+        elif reverse is not None:
+            pi = (pi + reverse.pi(omega, part).conj()) * 0.5
+        return self.xp.linalg.cholesky(self.xp.eye(len(self.c)) + pi)
 
     def energy(self, nw=32, part="rest"):
         """dRPA log integral per q. Average over q for energy per cell."""
+        if not self.channels:
+            return 0.0
         if self.separate:
             gap = self.xp.concatenate(
                 [
@@ -155,9 +227,9 @@ class Block:
             total += dw * log_integrand(self._chol(w, part), self.xp)
         return total / (2 * np.pi)
 
-    def screened(self, omega=0.0, *, pairs=None, part="rest"):
+    def screened(self, omega=0.0, *, pairs=None, part="rest", reverse=None):
         """W or pairs^H W pairs. Only solve with the positive dielectric."""
-        if part == "rest" and self.bare:
+        if not self.channels or (part == "rest" and self.bare):
             _check_frequency(omega)
             v = self.x.kernel[self.q]
             return v.copy() if pairs is None else hermitian(pairs.conj().T @ v @ pairs)
@@ -169,24 +241,59 @@ class Block:
         rhs = self.c.conj().T
         if pairs is not None:
             rhs = rhs @ pairs
-        y = solve_triangular(self._chol(omega, part), rhs, lower=True)
+        chol = self._chol(omega, part, reverse)
+        # CuPy casts the RHS to the triangular matrix's dtype.
+        chol = chol.astype(self.xp.result_type(chol, rhs), copy=False)
+        y = solve_triangular(chol, rhs, lower=True)
         return hermitian(y.conj().T @ y)
 
 
+class Block(_Response):
+    """One momentum transfer. Reuse its Coulomb root for every frequency.
+
+    separate=True uses the repository's separable resolvent without a
+    particle-hole table. Otherwise evaluate the weighted transition Gram.
+    """
+
+    def __init__(self, x, q, weights, *, separate=False):
+        super().__init__(x, q, _weights(x, weights), x.root(q), separate)
+
+
 def interactions(x, weights, omega=(0.0,), *, separate=False):
-    """Return (bare[p,q,r,s], screened[w,p,q,r,s]) in chemists' order."""
+    """Local bare and frequency-even screened tensors in chemists' order."""
     if x.local is None:
         raise ValueError("Build factors with local targets")
     xp = x.xp
     nk, _, n = x.local.shape
     bare = xp.zeros((n * n, n * n), dtype=xp.result_type(x.local, x.kernel))
     result = xp.zeros((len(omega), *bare.shape), dtype=bare.dtype)
-    for q in range(nk):
-        block = Block(x, q, weights, separate=separate)
+    channels = _weights(x, weights)
+
+    def add_pair(a, value, both):
+        a += value
+        if both:
+            # L(-q)[p,r] = L(q)[r,p]*, and the projected matrix is Hermitian.
+            a += value.reshape((n,) * 4).T.reshape(value.shape)
+
+    for q, neg in enumerate(negative_indices(x.mesh)):
+        reciprocal = xp.array_equal(x.kernel[neg], x.kernel[q].conj())
+        if reciprocal and q > neg:
+            continue
+        # The even susceptibility includes both i -> a at q and its reverse
+        # at -q. Average them in the same Coulomb basis before solving Dyson.
+        c = x.root(q)
+        block = _Response(x, q, channels, c, separate)
+        if reciprocal and q == neg:
+            reverse = block
+        else:
+            reverse = _Response(x, neg, channels, c.conj(), separate)
         pairs = _local_pairs(x.local, block.ka, xp)
-        bare += pairs.conj().T @ x.kernel[q] @ pairs
+        v = hermitian(pairs.conj().T @ x.kernel[q] @ pairs)
+        both = reciprocal and q < neg
+        add_pair(bare, v, both)
         for j, w in enumerate(omega):
-            result[j] += block.screened(w, pairs=pairs)
+            u = block.screened(w, pairs=pairs, reverse=reverse)
+            add_pair(result[j], u, both)
 
     def tensor(a):
         return (a / nk).reshape(*a.shape[:-2], n, n, n, n).swapaxes(-4, -3)
@@ -233,7 +340,7 @@ class LocalSpace:
     """Local orbitals and projected mean-field data, in a common spin basis."""
 
     coeff: np.ndarray
-    weights: tuple
+    weights: BandWeights
     density: tuple
     fock: tuple
     reference_energy: float
@@ -270,7 +377,7 @@ class LocalSpace:
             fock = np.asarray(mf.get_fock(dm=mf.make_rdm1())).reshape(
                 len(occ), nao, nao
             )
-        w, d, f = [], [], []
+        w, rotations, d, f = [], [], [], []
         for spin, (mo, en, pop) in enumerate(zip(coeff, eps, occ, strict=True)):
             b = mo.conj().swapaxes(1, 2) @ s @ c
             bh = b.conj().swapaxes(1, 2)
@@ -285,12 +392,16 @@ class LocalSpace:
             else:
                 f.append(c[0].conj().T @ fock[spin] @ c[0])
             ordered = np.argsort(-rho, axis=1, kind="stable")[:, frozen:]
-            prob = np.take_along_axis((abs(b) ** 2).sum(axis=2), ordered, axis=1)
-            if prob.max() > 1 + 1e-8:
-                raise ValueError("Invalid projector weights")
-            prob[abs(prob - 1) < 1e-12] = 1
-            w.append(prob.clip(0, 1))
-        return cls(c, tuple(w), tuple(d), tuple(f), float(mf.e_tot))
+            prob, blocks = _projector(b, en, pop, ordered)
+            w.append(prob)
+            rotations.append(blocks)
+        return cls(
+            c,
+            BandWeights(tuple(w), tuple(rotations)),
+            tuple(d),
+            tuple(f),
+            float(mf.e_tot),
+        )
 
     def hamiltonian(self, eri):
         """Normal order around the reference using this interaction throughout.
@@ -299,9 +410,7 @@ class LocalSpace:
         reference density. Fix the scalar by its mean-field expectation.
         The caller chooses the charge sector for a noninteger projection.
         """
-        if hasattr(eri, "get"):
-            eri = eri.get()
-        eri = np.asarray(eri)
+        eri = host(eri)
         if eri.shape != (self.coeff.shape[-1],) * 4:
             raise ValueError("Expected one local four-index interaction")
         g = 2 // len(self.density)

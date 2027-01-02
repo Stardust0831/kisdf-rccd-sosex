@@ -6,8 +6,9 @@ from functools import cached_property
 import numpy as np
 
 from . import direct
-from .embedding_integrals import Reference, host
+from .embedding_integrals import Reference
 from .embedding_solvers import Hamiltonian
+from .isdf import host
 
 __all__ = ["Fragment", "Reference", "embed"]
 

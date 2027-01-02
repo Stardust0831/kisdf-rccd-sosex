@@ -8,7 +8,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from .isdf import Factors
+from .isdf import Factors, host
 
 
 def _adj(x):
@@ -70,12 +70,30 @@ class Bath:
         return _real((_adj(self.coeff) @ xp.asarray(op) @ self.coeff).sum(axis=0), xp)
 
 
-def baths(dm, overlap, mesh, fragments, xp=np, *, method="lowdin", cell=None, tol=1e-8):
-    """Schmidt baths from fragment columns of the spin-summed RHF density."""
+def baths(
+    dm,
+    overlap,
+    mesh,
+    fragments,
+    xp=np,
+    *,
+    method="lowdin",
+    cell=None,
+    tol=1e-8,
+    complete=False,
+):
+    """Schmidt baths, optionally requiring one complete primitive-cell tiling."""
     s, dm = xp.asarray(overlap), xp.asarray(dm)
     nk, n, _ = s.shape
     if nk != np.prod(mesh) or dm.shape != s.shape:
         raise ValueError("Incompatible k-point mesh, density and overlap")
+    if complete:
+        fragments = tuple(fragments)
+        ids = np.concatenate(fragments) if fragments else np.array([])
+        if not np.array_equal(np.sort(ids % n), np.arange(n)):
+            raise ValueError(
+                "Charge matching requires a complete, nonoverlapping fragment tiling"
+            )
     c = localize(s, xp, method=method, cell=cell)
     dual = s @ c
     d = (_adj(dual) @ dm @ dual) * 0.5
@@ -204,10 +222,6 @@ class Result:
     mu: float
 
 
-def _host(a):
-    return a.get() if hasattr(a, "get") else np.asarray(a)
-
-
 def solve(impurity, solver="CCSD", mu=0.0):
     """PySCF restricted impurity. Return fragment electronic energy and charge."""
     from pyscf import ao2mo, cc, gto, mp, scf
@@ -217,7 +231,7 @@ def solve(impurity, solver="CCSD", mu=0.0):
     b = impurity.bath
     nf, n = b.nfrag, len(b.density)
     core, env, eri, guess = map(
-        _host, (impurity.hcore, impurity.environment, impurity.eri, b.density)
+        host, (impurity.hcore, impurity.environment, impurity.eri, b.density)
     )
     h = core + env
     h[np.arange(nf), np.arange(nf)] -= mu
@@ -309,9 +323,21 @@ def kernel(
     matching. The returned electronic energy excludes nuclear repulsion.
     """
     mf = mf.to_kscf()
+    s = xp.asarray(mf.get_ovlp())
+    spaces = tuple(
+        baths(
+            mf.make_rdm1(),
+            s,
+            mesh,
+            fragments,
+            xp,
+            method=method,
+            cell=mf.cell,
+            complete=target is not None,
+        )
+    )
     factors = Factors.build(mf, mesh, p, xp, all_pairs=True, weighted_fit=weighted_fit)
-    s, h = xp.asarray(mf.get_ovlp()), xp.asarray(mf.get_hcore())
+    h = xp.asarray(mf.get_hcore())
     mo = xp.asarray(mf.mo_coeff)
-    spaces = baths(mf.make_rdm1(), s, mesh, fragments, xp, method=method, cell=mf.cell)
     parts = [embed(factors, mo, s, h, b, block=block) for b in spaces]
     return solve_fragments(parts, solver, target=target, bracket=bracket)

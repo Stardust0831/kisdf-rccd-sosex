@@ -1,21 +1,22 @@
 """CPU and CUDA tests with independent transition, AO and many-body references."""
 
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
 from pyscf import ao2mo, dft, fci, gto, scf
+from pyscf.pbc import df as pdf
+from pyscf.pbc import gto as pgto
+from pyscf.pbc import scf as pscf
 
 from kisdf_rccd.crpa import Block, LocalSpace, band_window, hubbard, interactions
-from kisdf_rccd.isdf import Factors
+from kisdf_rccd.isdf import Factors, host
 from kisdf_rccd.systems import crystal
 
 
 @pytest.fixture(params=["cpu", pytest.param("cuda", marks=pytest.mark.gpu)])
 def xp(request):
     return np if request.param == "cpu" else request.getfixturevalue("cp")
-
-
-def host(a):
-    return a.get() if hasattr(a, "get") else np.asarray(a)
 
 
 def model(xp, spin):
@@ -188,6 +189,112 @@ def test_periodic_projector(xp):
         estimates.append(host(wr))
         assert hubbard(wr[0])[0] < hubbard(bare)[0]
     np.testing.assert_allclose(*estimates, rtol=0, atol=1e-10)
+
+
+def test_degenerate_bloch_projector(xp):
+    rng = np.random.default_rng(42)
+    mesh = (3, 1, 1)
+    mo = np.tile(np.eye(3, dtype=complex), (3, 1, 1))
+    e = np.tile([-0.5, 0.4, 0.4], (3, 1))
+    mf = SimpleNamespace(
+        cell=True,
+        mol=SimpleNamespace(nao=3),
+        to_kscf=lambda: mf,
+        mo_coeff=mo,
+        get_ovlp=lambda: np.tile(np.eye(3), (3, 1, 1)),
+        mo_occ=np.tile([2, 0, 0], (3, 1)),
+        mo_energy=e,
+        e_tot=0.0,
+    )
+    # Time-reversed AO samples and a fixed local span. Only -k changes gauge.
+    ao = rng.normal(size=(3, 5, 3)) * 0.5 + 0j
+    ao[1] += 0.5j * rng.normal(size=(5, 3))
+    ao[2] = ao[1].conj()
+    targets = np.array([[0.8, 0], [0.6, 0], [0, 1]])
+    u, _ = np.linalg.qr(rng.normal(size=(2, 2)) + 1j * rng.normal(size=(2, 2)))
+    ref = None
+    for rotation in (np.eye(2), u):
+        mo[2, 1:, 1:] = rotation
+        space = LocalSpace.from_mf(mf, targets)
+        phi = xp.asarray(ao @ mo)
+        x = Factors(
+            mesh,
+            xp.asarray(e[:, :1]),
+            xp.asarray(e[:, 1:]),
+            phi[:, :, :1],
+            phi[:, :, 1:],
+            xp.tile(xp.eye(5), (3, 1, 1)),
+            xp,
+            local=xp.asarray(ao @ space.coeff),
+        )
+        if ref is None:
+            # The original basis diagonalizes the virtual projector.
+            w = (np.tile([0.64, 0.36, 1.0], (3, 1)),)
+            ref = host(interactions(x, w, (0, 0.25))[1])
+        for separate in (False, True):
+            _, wr = interactions(x, space.weights, (0, 0.25), separate=separate)
+            wr = host(wr)
+            np.testing.assert_allclose(wr, ref, atol=1e-13, rtol=0)
+            np.testing.assert_allclose(
+                wr, wr.transpose(0, 3, 4, 1, 2), atol=1e-14, rtol=0
+            )
+
+
+def test_even_response_complex_pairs(xp):
+    # A complex determinant at a self-inverse q. The two transition
+    # directions must enter the dielectric before inversion.
+    x = model(xp, False)
+    o, v, local = (host(a[:1]) for a in (x.o, x.v, x.local))
+    eye = np.eye(o.shape[1])
+    x = Factors(
+        (1, 1, 1),
+        x.eo[:1],
+        x.ev[:1],
+        x.o[:1],
+        x.v[:1],
+        xp.asarray(eye[None]),
+        xp,
+        local=x.local[:1],
+    )
+    gap = host(x.ev[0])[None, :] - host(x.eo[0])[:, None]
+    rho = (o[0].conj()[:, :, None] * v[0, :, None, :]).reshape(len(eye), -1)
+    chi = ((rho * (4 / gap.ravel())) @ rho.conj().T).real
+    pairs = (local[0].conj()[:, :, None] * local[0, :, None, :]).reshape(len(eye), -1)
+    expected = pairs.conj().T @ np.linalg.solve(eye + chi, pairs)
+    for separate in (False, True):
+        _, w = interactions(x, band_window(x, []), separate=separate)
+        np.testing.assert_allclose(
+            host(w[0]).swapaxes(0, 1).reshape(4, 4), expected, rtol=0, atol=1e-13
+        )
+
+
+@pytest.mark.parametrize("periodic", [False, True])
+def test_no_excitations(xp, periodic):
+    if periodic:
+        cell = pgto.M(
+            atom="He 0 0 0", a=np.eye(3) * 4, mesh=[9] * 3, basis="sto-3g", verbose=0
+        )
+        mf = pscf.KRHF(cell, cell.make_kpts((1, 1, 1)), exxdiv=None)
+        mf.mo_coeff = mf.get_ovlp() ** -0.5
+        mf.mo_energy, mf.mo_occ = np.array([[-0.8]]), np.array([[2.0]])
+        ref = pdf.FFTDF(cell).ao2mo(mf.mo_coeff[0].real, compact=False).item()
+    else:
+        mol = gto.M(atom="He 0 0 0", basis="sto-3g", verbose=0)
+        mf = scf.RHF(mol).run()
+        ref = ao2mo.kernel(mol, mf.mo_coeff, compact=False).item()
+    space = LocalSpace.from_mf(mf, np.eye(1))
+    x = Factors.build(mf, (1, 1, 1), 4, xp, targets=space.coeff, weighted_fit=True)
+    assert x.nph == 0
+    assert x.transitions(0)[1].shape == (0, 1)
+    assert not x.polarizability(0, 0).any()
+    assert x.compressed(0)[0] == 0
+    for separate in (False, True):
+        block = Block(x, 0, space.weights, separate=separate)
+        assert block.energy() == 0
+        assert not block.pi(part="full").any()
+        v, wr = interactions(x, space.weights, (0, 1), separate=separate)
+        np.testing.assert_allclose(host(v), ref, rtol=0, atol=1e-13)
+        np.testing.assert_allclose(host(wr), ref, rtol=0, atol=1e-13)
 
 
 def test_invalid_weights():

@@ -5,11 +5,7 @@ from pyscf import ao2mo
 from pyscf.pbc.tools.k2gamma import get_phase
 
 from . import direct
-from .isdf import Factors
-
-
-def host(a):
-    return a.get() if hasattr(a, "get") else np.asarray(a)
+from .isdf import Factors, host
 
 
 def _real(a):

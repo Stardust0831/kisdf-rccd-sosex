@@ -30,6 +30,53 @@ def close(x, y, tol=1e-12):
     np.testing.assert_allclose(x, y, rtol=0, atol=tol)
 
 
+@pytest.mark.parametrize("method", ["CCSD", "CCSD(T)", "FCI"])
+@pytest.mark.parametrize("projected", [False, True])
+def test_filled_spin(method, projected):
+    mol = gto.M(atom="He 0 0 0; H 0 0 1", spin=1, basis="sto-3g", verbose=0)
+    mf = scf.UHF(mol).run(conv_tol=1e-13)
+    assert mf.converged and mol.nelec == (2, 1)
+    ref = Reference(mf)
+    fragments = [Fragment(ref, [i]) for i in range(2 if projected else 1)]
+    result = embed(ref, fragments, threshold=0, method=method, projected=projected)
+    close(result.totals, fci.FCI(mf).kernel()[0])
+
+
+def test_filled_spin_with_triples():
+    # A filled alpha shell still permits beta-beta-beta triples. Compare to
+    # the independent spin-orbital solver, which has no empty spin blocks.
+    mol = gto.M(
+        atom=[("He" if i % 2 else "H", (0, 0, i * 0.9)) for i in range(6)],
+        spin=3,
+        basis="sto-3g",
+        verbose=0,
+    )
+    mf = scf.UHF(mol).run(conv_tol=1e-13)
+    assert mf.converged and mol.nelec == (6, 3)
+    solver = cc.GCCSD(mf.to_ghf()).run(
+        conv_tol=1e-13, conv_tol_normt=1e-11, max_cycle=300
+    )
+    assert solver.converged
+    triples = solver.ccsd_t()
+    assert abs(triples) > 1e-10
+    ref = Reference(mf)
+    result = embed(ref, [Fragment(ref, [0])], threshold=0)
+    close(result.totals, solver.e_tot + triples, 1e-10)
+
+
+def test_empty_spin():
+    mol = gto.M(atom="H 0 0 0; H 0 0 1", spin=2, basis="6-31g", verbose=0)
+    mf = scf.UHF(mol).run(conv_tol=1e-13)
+    assert mf.converged and mol.nelec == (2, 0)
+    ref = Reference(mf)
+    fragments = [Fragment(ref, [i]) for i in range(mol.nao)]
+    exact = fci.FCI(mf).kernel()[0]
+    assert abs(exact - mf.e_tot) > 1e-6
+    for method in ("CCSD", "CCSD(T)", "FCI"):
+        result = embed(ref, fragments, threshold=0, method=method, projected=True)
+        close(result.totals, exact)
+
+
 @pytest.mark.parametrize("n", [3, 4])
 def test_full_molecule(n):
     mf = chain(n)

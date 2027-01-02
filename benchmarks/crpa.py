@@ -39,27 +39,37 @@ def fftdf(mf, mesh, space):
     coords = cell.get_uniform_grids()
     ao = cp.asarray(np.asarray(cell.eval_gto("PBCGTOval", coords, kpts=mf.kpts)))
     local = ao @ cp.asarray(space.coeff)
-    mo = ao @ cp.asarray(mf.mo_coeff)
-    eps = cp.asarray(mf.mo_energy)
+    coeff, energies = space.weights.rotate(
+        0, np.asarray(mf.mo_coeff), np.asarray(mf.mo_energy)
+    )
+    mo = ao @ cp.asarray(coeff)
+    eps = cp.asarray(energies)
     proj = cp.asarray(space.weights[0])
     no = cell.nelectron // 2
     nk, ng, m = local.shape
     plus = get_kconserv(cell, mf.kpts)[:, 0]
     bare, screened = 0, 0
-    for ka, q in zip(plus, cell.make_kpts(mesh, wrap_around=True), strict=True):
+
+    def transitions(ka):
         gap = eps[ka, None, no:] - eps[:, :no, None]
         rest = 1 - proj[:, :no, None] * proj[ka, None, no:]
-        # Restricted spin degeneracy and static 2/D.
-        s = cp.sqrt(4 * rest.ravel() / (nk * gap.ravel()))
+        # Each direction carries the restricted spin degeneracy.
+        s = cp.sqrt(2 * rest.ravel() / (nk * gap.ravel()))
         rho = mo[:, :, :no, None].conj() * mo[ka, :, None, no:]
-        ov = rho.transpose(1, 0, 2, 3).reshape(ng, -1)
+        return rho.transpose(1, 0, 2, 3).reshape(ng, -1) * s
+
+    for ka, q in zip(plus, cell.make_kpts(mesh, wrap_around=True), strict=True):
+        forward = transitions(ka)
+        minus = np.argsort(ka)
+        backward = forward if np.array_equal(minus, ka) else transitions(minus)
         t = (local[:, :, :, None].conj() * local[ka, :, None, :]).mean(axis=0)
-        z = cp.column_stack((ov * s, t.reshape(ng, -1)))
+        z = cp.column_stack((forward, backward.conj(), t.reshape(ng, -1)))
         v = project(cell, coords, z, q, cp)
-        a, b = v[: s.size, : s.size], v[: s.size, s.size :]
-        u = v[s.size :, s.size :]
+        size = 2 * forward.shape[1]
+        a, b = v[:size, :size], v[:size, size:]
+        u = v[size:, size:]
         bare += u
-        screened += u - b.conj().T @ cp.linalg.solve(cp.eye(s.size) + a, b)
+        screened += u - b.conj().T @ cp.linalg.solve(cp.eye(size) + a, b)
     return tuple((v / nk).reshape((m,) * 4).swapaxes(0, 1) for v in (bare, screened))
 
 

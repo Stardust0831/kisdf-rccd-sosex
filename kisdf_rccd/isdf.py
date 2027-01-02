@@ -8,9 +8,18 @@ from pyscf.pbc import tools
 from .direct import frozen_count, hermitian, molecular_orbitals
 
 
+def host(a):
+    return a.get() if hasattr(a, "get") else np.asarray(a)
+
+
 def differences(mesh):
     grid = np.indices(mesh).reshape(3, -1)
     return np.ravel_multi_index(grid[:, :, None] - grid[:, None], mesh, mode="wrap")
+
+
+def negative_indices(mesh):
+    """Flat indices of -k on a wrapped mesh."""
+    return np.ravel_multi_index(-np.indices(mesh).reshape(3, -1), mesh, mode="wrap")
 
 
 def shift(mesh, k, q):
@@ -235,20 +244,21 @@ def project(cell, coords, z, q, xp):
     return hermitian((freq.conj() * coul) @ freq.T) * (cell.vol / ng**2)
 
 
+def _local_pair(local, nspin):
+    # Unit weight relative to the mean spin Gram, also in the bare limit.
+    return local * np.sqrt(max(nspin, 1)), local
+
+
 def _select_active(data, p, xp, weighted, local=None, *, full=(), weighted_fit=False):
     """Select on OV or full products, with optional local probes."""
     if full and p is None:
         return [], np.arange(full[0].shape[1])
     ov = [(o, v, (eo, ev)) for eo, ev, o, v in data if o.shape[-1] and v.shape[-1]]
     active = [(mo, mo, None) for mo in full] if full else ov
+    if local is not None:
+        active.append((*_local_pair(local, len(active)), None))
     if not active:
         raise ValueError("Empty occupied-virtual product space")
-    if local is not None:
-        # OV products alone need not span even the diagonal local densities.
-        # External probes have unit fit weight, with no excitation denominator.
-        # Keep their weight relative to the *mean* spin Gram invariant
-        # when a closed shell is represented by two identical channels.
-        active.append((local * np.sqrt(len(active)), local, None))
     ids = _pivots(
         [_features(o, v, xp, en if weighted else None) for o, v, en in active], p, xp
     )
@@ -300,13 +310,12 @@ def _molecular_fit(cls, mf, p, xp, weighted, weighted_fit, frozen, targets):
         inverse = xp.linalg.pinv(pairs * weights, rcond=1e-6) * weights[:, None]
     else:
         inverse = xp.linalg.pinv(pairs, rcond=1e-6)
-    if xp is not np:
-        inverse = inverse.get()
+    inverse = host(inverse)
     dm = np.zeros((len(ids), mf.mol.nao, mf.mol.nao))
     start = 0
-    blocks = [(o, v) for _, _, o, v in orbitals]
+    blocks = [(o, v) for _, _, o, v in orbitals if o.shape[1] and v.shape[1]]
     if targets is not None:
-        blocks.append((targets[0] * np.sqrt(len(active) - 1), targets[0]))
+        blocks.append(_local_pair(targets[0], len(blocks)))
     for o, v in blocks:
         stop = start + o.shape[1] * v.shape[1]
         block = inverse[start:stop].T.reshape(len(ids), o.shape[1], v.shape[1])
@@ -381,7 +390,7 @@ class Factors:
 
     @property
     def nph(self):
-        return sum(len(x.o) * x.o.shape[2] * x.v.shape[2] for x in self.active)
+        return sum(len(x.o) * x.o.shape[2] * x.v.shape[2] for x in self.channels)
 
     @cached_property
     def vfft(self):
@@ -446,9 +455,7 @@ class Factors:
         unrestricted = len(bands) == 2
         coords = cell.get_uniform_grids()
         k = np.arange(len(mf.kpts))
-        negative = np.ravel_multi_index(
-            -np.indices(mesh).reshape(3, -1), mesh, mode="wrap"
-        )
+        negative = negative_indices(mesh)
         transfers = k[k <= negative]
         # Only real atomic basis functions obey this relation directly.
         # Keep the actual MO rotations at both k points.
@@ -540,6 +547,8 @@ class Factors:
     def density(self, q):
         """Unweighted gap and transition rows R, ordered by (spin,k,i,a)."""
         xp = self.xp
+        if self.local is not None and not self.nph:
+            return xp.empty(0), self.kernel[q, :0]
         if self.unrestricted:
             gaps, rows = zip(*(x.density(q) for x in self.active), strict=True)
             return xp.concatenate(gaps), xp.concatenate(rows)
@@ -567,6 +576,8 @@ class Factors:
         For x in [s/sqrt(2),s*sqrt(2)], expand 1/(x+y-iw) geometrically.
         The ratio has modulus <= 0.172 for every virtual energy and frequency.
         """
+        if self.local is not None and not self.nph:
+            return self.xp.zeros_like(self.kernel[q])
         if self.unrestricted:
             return sum(x.polarizability(q, omega) for x in self.active)
         xp = self.xp
@@ -600,6 +611,8 @@ class Factors:
 
         c = self.root(q)
         d, u = self.transitions(q, c)
+        if not len(d):
+            return 0.0, 0.0, u[:, :0]
         if head is not None:
             if q != 0 or separate:
                 raise ValueError("Optical column requires the explicit q=0 response")

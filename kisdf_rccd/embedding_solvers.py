@@ -1,16 +1,15 @@
 """Ring and wavefunction solvers for one spin-resolved embedded Hamiltonian."""
 
 import itertools
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import cached_property
 
 import numpy as np
 from pyscf import ao2mo, cc, fci, gto, scf
-from pyscf.ci import ucisd
 from scipy.linalg import block_diag
 
 from . import direct
-from .embedding_integrals import host
+from .isdf import host
 
 
 def _project(p, q, t):
@@ -164,19 +163,22 @@ class Hamiltonian:
             raise RuntimeError("Embedded FCI did not converge")
         if not self.projected:
             return e - self.determinant
-        # Only singles and doubles connect to the reference. Use the CI
-        # coefficients directly, including the disconnected doubles.
-        vec = ucisd.from_fcivec(ci, n, tuple(counts))
-        c0, singles, doubles = ucisd.cisdvec_to_amplitudes(vec, (n, n), tuple(counts))
+        # Reference-to-CI transition blocks give the singles and full doubles,
+        # including zero-sized blocks for a filled or empty spin sector.
+        c0 = ci[0, 0]
         if abs(c0) < 1e-10:
             raise ValueError("FCI projection requires a nonzero determinant overlap")
+        ref = np.zeros_like(ci)
+        ref[0, 0] = 1
+        dm1, dm2 = solver.trans_rdm12s(ref, ci, n, tuple(counts))
         p = self.weights * 2 if self.restricted else self.weights
         f = self.focks * 2 if self.restricted else self.focks
         total = 0.0
         for i, m in enumerate(counts):
-            total += np.vdot(f[i][:m, m:], p[i] @ singles[i][:, : len(f[i]) - m])
-        for (i, j), a, t in zip(((0, 0), (0, 1), (1, 1)), g, doubles, strict=True):
+            total += np.vdot(f[i][:m, m:], p[i] @ dm1[i][m : len(f[i]), :m].T)
+        for (i, j), a in zip(((0, 0), (0, 1), (1, 1)), g, strict=True):
             m, l = counts[i], counts[j]
+            t = dm2[2 * i + j][:m, m:, :l, l:].transpose(0, 2, 1, 3)
             ovov = a[:m, m:, :l, l:]
             total += (0.5 if i == j else 1.0) * np.einsum(
                 "iajb,ijab", ovov, _project(p[i], p[j], t)
@@ -231,10 +233,23 @@ class Hamiltonian:
     def solve(self, method="CCSD(T)"):
         if method not in ("CCSD", "CCSD(T)", "FCI"):
             raise ValueError("Expected CCSD, CCSD(T) or FCI")
-        if not any(
-            0 < n < len(f) for n, f in zip(self.counts, self.focks, strict=True)
-        ):
+        rank = sum(
+            min(n, len(f) - n) for n, f in zip(self.counts, self.focks, strict=True)
+        ) * (2 if self.restricted else 1)
+        if not rank:
             return 0.0
         if method == "FCI":
             return self._fci()
-        return self._cc(method == "CCSD(T)")
+        triples = method == "CCSD(T)" and rank >= 3
+        if triples and any(
+            n == len(f) for n, f in zip(self.counts, self.focks, strict=True)
+        ):
+            # Freeze a filled spectator in the Fock term. PySCF handles an
+            # empty spin in (T), but divides by zero for zero virtuals.
+            counts = [
+                n if n < len(f) else 0
+                for n, f in zip(self.counts, self.focks, strict=True)
+            ]
+            weights = [w[:n, :n] for n, w in zip(counts, self.weights, strict=True)]
+            return replace(self, counts=counts, weights=weights)._cc(True)
+        return self._cc(triples)

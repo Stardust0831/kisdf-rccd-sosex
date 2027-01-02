@@ -151,6 +151,14 @@ def test_gpu_integrals_and_energy(cp, weighted):
         assert abs(a.electrons - b.electrons) < 1e-8
 
 
+@pytest.mark.parametrize("fragments", [[[0], [0]], [[0], [2]], [[0]]])
+def test_charge_requires_primitive_cell_tiling(fragments):
+    mesh = (3, 1, 1)
+    mf, _ = periodic(mesh)
+    with pytest.raises(ValueError, match="fragment tiling"):
+        dmet.kernel(mf, mesh, fragments, 12, target=2)
+
+
 def test_full_gamma_kernel():
     mesh = (1, 1, 1)
     mf, s = periodic(mesh)
