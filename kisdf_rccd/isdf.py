@@ -1,4 +1,4 @@
-"""Occupied-virtual ISDF for molecules and ordered Gamma-centered meshes."""
+"""ISDF for molecules and ordered Gamma-centered meshes."""
 
 from functools import cached_property
 
@@ -99,11 +99,13 @@ def _features(o, v, xp, energies):
 
 
 def _mean_gram(parts):
-    """Average freshly computed Grams in place, without copying a lone block."""
+    """Average independent spin and optional local-pair Grams in place."""
     result = next(parts)
-    for part in parts:
+    count = 1
+    for count, part in enumerate(parts, 2):
         result += part
-        result *= 0.5  # At most two spin channels.
+    if count > 1:
+        result *= 1 / count
     return result
 
 
@@ -163,7 +165,7 @@ def _small_fit(active, ids, ka, xp, weighted):
     parts = []
     for o, v, en in active:
         part = _pairs(o, v, ka, slice(None))
-        if weighted:
+        if weighted and en is not None:
             part /= xp.sqrt(_gaps(en, ka, xp))
         parts.append(part)
     rows = xp.concatenate(parts, axis=1)
@@ -233,13 +235,27 @@ def project(cell, coords, z, q, xp):
     return hermitian((freq.conj() * coul) @ freq.T) * (cell.vol / ng**2)
 
 
-def _select_active(data, p, xp, weighted):
-    active = [(o, v, (eo, ev)) for eo, ev, o, v in data if o.shape[-1] and v.shape[-1]]
+def _select_active(data, p, xp, weighted, local=None, *, full=(), weighted_fit=False):
+    """Select on OV or full products, with optional local probes."""
+    if full and p is None:
+        return [], np.arange(full[0].shape[1])
+    ov = [(o, v, (eo, ev)) for eo, ev, o, v in data if o.shape[-1] and v.shape[-1]]
+    active = [(mo, mo, None) for mo in full] if full else ov
     if not active:
         raise ValueError("Empty occupied-virtual product space")
+    if local is not None:
+        # OV products alone need not span even the diagonal local densities.
+        # External probes have unit fit weight, with no excitation denominator.
+        # Keep their weight relative to the *mean* spin Gram invariant
+        # when a closed shell is represented by two identical channels.
+        active.append((local * np.sqrt(len(active)), local, None))
     ids = _pivots(
         [_features(o, v, xp, en if weighted else None) for o, v, en in active], p, xp
     )
+    if full and weighted_fit:
+        # Add both directions of the inverse-gap OV Gram to the full fit.
+        active.extend(ov)
+        active.extend((v, o, (-ev, -eo)) for o, v, (eo, ev) in ov)
     return active, ids
 
 
@@ -248,7 +264,7 @@ def _selected(data, ids):
     return tuple(zip(*selected, strict=True)) if len(data) == 2 else selected[0]
 
 
-def _molecular_fit(cls, mf, p, xp, weighted, weighted_fit, frozen):
+def _molecular_fit(cls, mf, p, xp, weighted, weighted_fit, frozen, targets):
     """Fit real molecular OV products on atom-centered points at Gamma.
 
     Project the Coulomb operator with PySCF J builds on interpolation
@@ -269,11 +285,17 @@ def _molecular_fit(cls, mf, p, xp, weighted, weighted_fit, frozen):
         )
         for eo, ev, o, v in orbitals
     ]
-    active, ids = _select_active(data, p, xp, weighted)
+    local = None if targets is None else ao[None] @ xp.asarray(targets)
+    active, ids = _select_active(data, p, xp, weighted, local)
     pairs = xp.concatenate([_pairs(o, v, [0], ids) for o, v, _ in active], axis=1)
     if weighted_fit:
         weights = 1 / xp.sqrt(
-            xp.concatenate([_gaps(en, [0], xp) for _, _, en in active])
+            xp.concatenate(
+                [
+                    _gaps(en, [0], xp) if en is not None else xp.ones(o.shape[-1] ** 2)
+                    for o, _, en in active
+                ]
+            )
         )
         inverse = xp.linalg.pinv(pairs * weights, rcond=1e-6) * weights[:, None]
     else:
@@ -282,14 +304,23 @@ def _molecular_fit(cls, mf, p, xp, weighted, weighted_fit, frozen):
         inverse = inverse.get()
     dm = np.zeros((len(ids), mf.mol.nao, mf.mol.nao))
     start = 0
-    for eo, ev, o, v in orbitals:
-        stop = start + len(eo) * len(ev)
-        block = inverse[start:stop].T.reshape(len(ids), len(eo), len(ev))
+    blocks = [(o, v) for _, _, o, v in orbitals]
+    if targets is not None:
+        blocks.append((targets[0] * np.sqrt(len(active) - 1), targets[0]))
+    for o, v in blocks:
+        stop = start + o.shape[1] * v.shape[1]
+        block = inverse[start:stop].T.reshape(len(ids), o.shape[1], v.shape[1])
         dm += o @ block @ v.T
         start = stop
     j, _ = scf.hf.get_jk(mf.mol, dm, hermi=0, with_k=False)
     kernel = hermitian(np.einsum("pij,qij->pq", dm, j))
-    return cls((1, 1, 1), *_selected(data, ids), xp.asarray(kernel[None]), xp)
+    return cls(
+        (1, 1, 1),
+        *_selected(data, ids),
+        xp.asarray(kernel[None]),
+        xp,
+        local=None if local is None else local[:, ids],
+    )
 
 
 class Factors:
@@ -300,10 +331,25 @@ class Factors:
     spins. Channel views share the same kernel and use single-spin weights.
     """
 
-    def __init__(self, mesh, eo, ev, o, v, kernel, xp=np, *, degeneracy=2):
+    def __init__(
+        self,
+        mesh,
+        eo,
+        ev,
+        o,
+        v,
+        kernel,
+        xp=np,
+        *,
+        degeneracy=2,
+        local=None,
+        all_pairs=False,
+    ):
         self.mesh, self.xp = mesh, xp
         self.eo, self.ev, self.o, self.v = eo, ev, o, v
         self.kernel = kernel
+        self.local = local
+        self.all_pairs = all_pairs
         self.unrestricted = isinstance(o, tuple)
         if self.unrestricted and len(o) != 2:
             raise ValueError("Expected alpha and beta channels")
@@ -314,7 +360,15 @@ class Factors:
         if not self.unrestricted:
             return (self,)
         return tuple(
-            Factors(self.mesh, *data, self.kernel, self.xp, degeneracy=1)
+            Factors(
+                self.mesh,
+                *data,
+                self.kernel,
+                self.xp,
+                degeneracy=1,
+                local=self.local,
+                all_pairs=self.all_pairs,
+            )
             for data in zip(self.eo, self.ev, self.o, self.v, strict=True)
         )
 
@@ -340,15 +394,50 @@ class Factors:
         return differences(self.mesh)
 
     @classmethod
-    def build(cls, mf, mesh, p, xp=np, *, weighted=False, weighted_fit=False, frozen=0):
+    def build(
+        cls,
+        mf,
+        mesh,
+        p,
+        xp=np,
+        *,
+        weighted=False,
+        weighted_fit=False,
+        frozen=0,
+        all_pairs=False,
+        targets=None,
+    ):
         """Freeze the lowest occupied bands before point selection and fitting.
 
         Inverse gaps can weight point selection and the fit independently.
+        Periodic all_pairs selects on every orbital pair. Its weighted_fit
+        adds inverse-gap OV and VO products to the uniform fit. Use p=None
+        with all_pairs for a small, uncompressed FFT-grid reference.
+        Optional AO coefficients targets[k,AO,p] add all local pair products
+        to the fit and return their orbital samples as local[k,I,p].
         """
+        if all_pairs and (frozen or weighted or not hasattr(mf, "cell")):
+            raise ValueError(
+                "Full pairs require periodic, unfrozen, unweighted selection"
+            )
+        if targets is not None:
+            targets = np.asarray(targets)
+            if targets.ndim == 2:
+                targets = targets[None]
+            if (
+                targets.ndim != 3
+                or targets.shape[:2] != (np.prod(mesh), mf.mol.nao)
+                or not targets.shape[2]
+            ):
+                raise ValueError("Expected nonempty targets[k,AO,p]")
         if not hasattr(mf, "cell"):
             if tuple(mesh) != (1, 1, 1):
                 raise ValueError("Molecular orbitals require a (1, 1, 1) mesh")
-            return _molecular_fit(cls, mf, p, xp, weighted, weighted_fit, frozen)
+            if targets is not None and np.iscomplexobj(targets):
+                raise ValueError("Molecular targets must be real")
+            return _molecular_fit(
+                cls, mf, p, xp, weighted, weighted_fit, frozen, targets
+            )
         mf = mf.to_kscf()
         cell = mf.cell
         if not np.allclose(cell.make_kpts(mesh), mf.kpts, rtol=0, atol=1e-9):
@@ -369,29 +458,42 @@ class Factors:
         coeff = xp.asarray(mf.mo_coeff).reshape(*e.shape[:2], -1, e.shape[-1])
         other = np.flatnonzero(transfers < negative[transfers])
         partners = negative[transfers[other]]
-        data = []
-        for c, eps, occ in zip(coeff, e, bands, strict=True):
-            mo = xp.empty((len(k), len(coords), coeff.shape[-1]), dtype=complex)
+
+        def sample(c, basis):
+            mo = xp.empty((len(k), len(coords), c.shape[-1]), dtype=complex)
             mo[transfers] = basis @ c[transfers]
             if len(other):
                 mo[partners] = basis[other].conj() @ c[partners]
-            data.append(
-                (eps[:, occ], eps[:, occ.stop :], mo[:, :, occ], mo[:, :, occ.stop :])
-            )
+            return mo
+
+        local = None if targets is None else sample(xp.asarray(targets), basis)
+        orbitals = [sample(c, basis) for c in coeff]
         del ao, basis
-        active, ids = _select_active(data, p, xp, weighted)
+        data = [
+            (eps[:, occ], eps[:, occ.stop :], mo[:, :, occ], mo[:, :, occ.stop :])
+            for mo, eps, occ in zip(orbitals, e, bands, strict=True)
+        ]
+        active, ids = _select_active(
+            data,
+            p,
+            xp,
+            weighted,
+            local,
+            full=orbitals if all_pairs else (),
+            weighted_fit=weighted_fit,
+        )
         kernel = xp.empty((len(k), len(ids), len(ids)), dtype=complex)
         pair_bytes = sum(o.nbytes * v.shape[-1] for o, v, _ in active)
         small = unrestricted and pair_bytes <= 64 << 20
         grams = None
-        if xp is not np and not weighted_fit and not small:
+        if active and xp is not np and not weighted_fit and not small:
             free, _ = xp.cuda.runtime.memGetInfo()
             pool = xp.get_default_memory_pool()
             available = free + pool.free_bytes()
             if pool.get_limit():
                 available = min(available, pool.get_limit() - pool.used_bytes())
             # Leave room for the slab FFTs, eigensolver and projection.
-            cache_bytes = len(transfers) * len(coords) * len(ids) * mo.itemsize
+            cache_bytes = len(transfers) * len(coords) * len(ids) * kernel.itemsize
             if len(active) * cache_bytes <= available // 4:
                 try:
                     grams = _mean_gram(
@@ -403,7 +505,9 @@ class Factors:
         qpts = cell.make_kpts(mesh, wrap_around=True)
         for j, i in enumerate(transfers):
             neg = negative[i]
-            if small:
+            if not active:
+                z = xp.eye(len(coords), dtype=complex)
+            elif small:
                 z = _small_fit(active, ids, shift(mesh, k, i), xp, weighted_fit)
             elif grams is None:
                 ka = shift(mesh, k, i)
@@ -420,7 +524,14 @@ class Factors:
             if neg != i:
                 kernel[neg] = u.conj()
             del z
-        return cls(mesh, *_selected(data, ids), kernel, xp)
+        return cls(
+            mesh,
+            *_selected(data, ids),
+            kernel,
+            xp,
+            local=None if local is None else local[:, ids],
+            all_pairs=all_pairs,
+        )
 
     def fft(self, x, inverse=False):
         f = self.xp.fft.ifftn if inverse else self.xp.fft.fftn

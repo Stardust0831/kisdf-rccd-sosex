@@ -13,6 +13,19 @@ def quadrature(nw):
     return (1 + x) / (1 - x), 2 * w / (1 - x) ** 2
 
 
+def frequencies(gap, nw, xp):
+    scale = float(xp.sqrt(gap.min() * gap.max()))
+    omega, weight = quadrature(nw)
+    return zip(omega * scale, weight * scale, strict=True)
+
+
+def log_integrand(chol, xp):
+    """log det(I + Pi) - Tr(Pi), stable in the high-frequency tail."""
+    delta = chol.diagonal().real ** 2 - 1
+    off = xp.tril(chol, -1)
+    return (xp.log1p(delta) - delta).sum() - xp.vdot(off, off).real
+
+
 def woodbury(gap, u, nw=32, xp=np, probe=None, response=None):
     """Return logdet dRPA and F with T approx -F F^H.
 
@@ -24,20 +37,14 @@ def woodbury(gap, u, nw=32, xp=np, probe=None, response=None):
         probe = xp.linalg.qr(u, mode="reduced")[0] if n > p else u
     y = xp.zeros_like(probe)
     eye = xp.eye(p)
-    scale = float(xp.sqrt(gap.min() * gap.max()))
-    omega, weight = quadrature(nw)
     energy = 0.0
-    for w, dw in zip(omega * scale, weight * scale):
+    for w, dw in frequencies(gap, nw, xp):
         r = u / (gap**2 + w * w)[:, None]
         pi = hermitian(
             u.conj().T @ ((2 * gap[:, None]) * r) if response is None else response(w)
         )
         chol = xp.linalg.cholesky(eye + pi)
-        # Tr(Pi) = sum(diag(L)^2 - 1) + ||strict_lower(L)||_F^2.
-        # Avoid first-order cancellation in the high-frequency tail.
-        delta = chol.diagonal().real ** 2 - 1
-        off = xp.tril(chol, -1)
-        energy += dw * ((xp.log1p(delta) - delta).sum() - xp.vdot(off, off).real)
+        energy += dw * log_integrand(chol, xp)
         if xp is np:
             from scipy.linalg import cho_solve
 
