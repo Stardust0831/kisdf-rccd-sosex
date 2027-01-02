@@ -1,10 +1,14 @@
-# k-ISDF direct ring CCD and SOSEX
+# k-ISDF direct ring CCD, SOSEX, and Quantum Embedding
 
 **English** | [中文](README_zh.md)
 
-A research implementation of direct ring coupled cluster doubles (drCCD) in Python, supporting both **closed-shell (RHF/RKS)** and **collinear spin-unrestricted (UHF/UKS)** references for molecules and periodic crystals. It pairs an exact dense solver with compressed Woodbury–Nyström and Laplace–Galerkin periodic solvers for direct RPA (dRPA) and second-order screened exchange (SOSEX), allowing amplitude, fit, basis, and finite-size errors to be isolated cleanly.
+A research implementation of direct ring coupled cluster doubles (drCCD), second-order screened exchange (SOSEX), and **k-ISDF quantum embedding** in Python, supporting both **closed-shell (RHF/RKS)** and **collinear spin-unrestricted (UHF/UKS)** references for molecules and periodic crystals. Built on a unified deterministic k-point ISDF factor backbone (`kisdf_rccd/isdf.py`), it pairs an exact dense solver with compressed Woodbury–Nyström and Laplace–Galerkin periodic solvers, and extends the same GPU factors to three quantum embedding workflows:
 
-On diamond Si with a 4³ mesh and 208 interpolation points, a 3% singular-value threshold reduced the SOSEX step from 16.69 to 6.83 seconds (−0.028 meV/atom vs. untruncated), while the batched CUDA Laplace–Galerkin path runs full-shell 5³/104 Si SOSEX in **28.40 s** in FP64 (**20.61 s** with `fft_precision="fp32"`). [See timing conditions](#v100-measurements) and the [five-volume equation of state](#diamond-silicon).
+1. **WFT-in-dRPA(SOSEX)** (`kisdf_rccd/embedding*.py`): DMET / MP2-BNO / dRPA-BNO local clusters with double-counting-free `CCSD(T)` / `CCSD` / `FCI` corrections on top of dRPA or dRPA + SOSEX.
+2. **Constrained RPA (`cRPA`)** (`kisdf_rccd/crpa.py`): $`O(P^3)`$ Cholesky frequency-dependent screened interactions $`W_r(i\omega)`$ without inverting $`V_q`$, supporting band windows, gauge-invariant degenerate-manifold projectors, and spin-resolved systems.
+3. **GPU Periodic DMET** (`kisdf_rccd/gpu_dmet.py`): End-to-end CuPy bath construction, all-pair k-ISDF local integral transformation without k-triple tables, and global chemical-potential charge matching.
+
+On diamond Si with a 4³ mesh and 208 interpolation points, a 3% singular-value threshold reduced the SOSEX step from 16.69 to 6.83 seconds (−0.028 meV/atom vs. untruncated), while the batched CUDA Laplace–Galerkin path runs full-shell 5³/104 Si SOSEX in **28.40 s** in FP64 (**20.61 s** with `fft_precision="fp32"`). On 5³ Si and BN periodic DMET, fitting and transforming both atomic fragments on V100 takes **0.445 s / 0.467 s** (**28.0× / 34.8×** faster than same-node CPU `FFTDF`). [See V100 measurements](#v100-measurements), [Quantum Embedding](#quantum-embedding), and the [five-volume equation of state](#diamond-silicon).
 
 ## Quick start
 
@@ -18,9 +22,9 @@ python -m pytest -q -rs
 python benchmarks/plot.py
 ```
 
-The first test command runs short CPU checks. The full suite adds periodic PySCF tests, spin-resolved checks, frozen-core / optical-limit tests, and CUDA comparisons (which skip when CuPy or a GPU device is unavailable). The plotting script reads only the [CSV files](benchmarks/), prints fitted parameters and regenerates all three figures. No SCF is needed for plotting.
+The first test command runs short CPU checks. The full suite (156 tests on CUDA) adds periodic PySCF tests, spin-resolved checks, frozen-core / optical-limit tests, quantum embedding / cRPA / GPU DMET regressions, and CUDA comparisons (which skip when CuPy or a GPU device is unavailable). The plotting script reads only the [CSV files](benchmarks/), prints fitted parameters and regenerates the core drCCD/SOSEX figures; embedding figures are generated from the corresponding `benchmarks/embedding_*.csv` and `benchmarks/dmet*.csv` tables.
 
-To compare the two solvers on a small block with equal gaps, try
+To compare the two ring solvers on a small block with equal gaps, try
 
 ```python
 import numpy as np
@@ -60,9 +64,9 @@ E_{d,q}=\tfrac12\mathrm{Re}\,\mathrm{Tr}(B^\dagger T),
 
 For identical $`\alpha`$ and $`\beta`$ orbitals the unrestricted solver reduces to the restricted solver to `<= 1e-13 Ha`; for one-electron systems (`H`, `H₂⁺`), $`B=K`$ gives exact self-interaction cancellation ($`E_d+E_x = 0`$); and first-order amplitudes reproduce PySCF `UMP2` same-spin and opposite-spin energies within `1.12e-16 Ha`.
 
-### Deterministic k-point ISDF, frozen core, and spin support
+### Deterministic k-point ISDF, all-pair / local fitting, frozen core, and spin support
 
-[Point selection](kisdf_rccd/isdf.py) uses every uniform real-space grid point. For occupied and virtual orbitals across **all** pairs of momenta (averaged over active spins for unrestricted references), form the conceptual features
+[Point selection and fitting](kisdf_rccd/isdf.py) uses every uniform real-space grid point. For occupied and virtual orbitals across **all** pairs of momenta (averaged over active spins for unrestricted references), form the conceptual features
 
 ```math
 A_{r,ikak'}=o_{ki}(r)^*v_{k'a}(r)\sqrt{w_{ikak'}},
@@ -72,9 +76,10 @@ A_{r,ikak'}=o_{ki}(r)^*v_{k'a}(r)\sqrt{w_{ikak'}},
 
 Pivoted Cholesky picks the largest residual diagonal in $`\mathrm{Re}(AA^\dagger)`$ and generates one column at a time. The inverse-gap selection option (`weighted=True`) factors the band-pair weights by SVD. For each transfer, least-squares fitting and FFT Coulomb projection give $`V_q`$ on the selected points.
 
-Opt-in controls on `Factors.build(...)` leave the default full-valence unweighted behavior unchanged:
+Opt-in controls on `Factors.build(...)` leave the default full-valence unweighted OV behavior unchanged:
 
 - **Inverse-gap weighted least-squares fit (`weighted_fit=True`)**: Solves $`Z = (A W B^\dagger)(B W B^\dagger)^+`$ with $`W = \mathrm{diag}(1/\Delta)`$, aligning the fitting metric with the $`1/\Delta`$ weight of the static independent-particle response. On diamond Si (GTH-DZVP, 4³ mesh), keeping 104 unweighted points and switching on `weighted_fit=True` shrinks the 104-to-208-point dRPA gap from **96.18 to 1.80 meV/atom** (SOSEX from 22.16 to 5.53 meV/atom). Against exact 2³ FFTDF reference energies, `weighted_fit=True` reaches **−0.68 / −0.014 meV/atom** at 156 points, and halving the five-volume Si EOS from 312 uniform to 156 weighted points preserves each finite-mesh curve shape within **0.742 meV/atom**.
+- **All-pair & local-target fitting (`all_pairs=True`, `targets=...`)**: Extends the same k-ISDF selection and fitting engine to occupied–occupied, virtual–virtual, and local target orbital products so WFT-in-dRPA, cRPA, and GPU periodic DMET share one factor build (including bare-interaction limits when no OV transitions exist).
 - **Frozen occupied bands (`frozen=f`)**: Excludes the lowest $`f`$ occupied bands at every $`k`$-point before selection and fitting (`frozen=0` or `None` retains the full determinant, matching `f018c4e` byte-for-byte; verified against PySCF FFTDF and KMP2/KRPA to `<= 1e-13 Ha`). Note that freezing Mg semicore bands in MgO (`frozen=4` or `5`) does not remove MgO's large ISDF shell cancellation (`131.78 → 207.52 Ha/cell`).
 - **k-FFT cross-correlation GPU build**: On the default unweighted GPU path, `Factors.build` evaluates the $`k`$-space cross-Gram for all time-reversal-independent transfers in $`O(N_k\log N_k)`$ via FFT cross-correlation (with an automatic 1/4-VRAM budget fallback to per-$`q`$ fitting) and exploits real-AO conjugate symmetry across $`(k,-k)`$ pairs, speeding up unweighted GPU `Factors.build` by **2.15×–3.21×** on 4³–5³ Si meshes.
 
@@ -104,7 +109,7 @@ T\approx -Y(2Q^\dagger Y+Y^\dagger Y)^+Y^\dagger=-FF^\dagger.
 
 The log determinant bypasses amplitude compression. The trace energy $`-\lVert U^\dagger F\rVert_F^2/2`$ is a separate diagnostic.
 
-An optional **GTH-compatible $`q\to 0`$ optical head-and-wing diagnostic** ([`kisdf_rccd/long_wavelength.py`](kisdf_rccd/long_wavelength.py), `--q0` on `eos`/`scan`, default `False`) computes dipole-limit matrix elements via three-axis shifted occupied projector derivatives $`D_{ia}^{\hat e} = -\partial_{\hat e} P_{ia}`$ (including nonlocal GTH pseudopotential terms, matching the full augmented log determinant via Schur complement to `1.12e-16 Ha/cell`). Because replacing the entire coarse-mesh missing cell with the constant $`q\to 0`$ limit over-weights coarse meshes (widening the Si 312-point `3³,4³ → 5³` residual from `−16.39` to `−21.87 meV/atom`, while revealing a `+2.10 meV/atom` optical SOSEX contribution at `5³`), it is kept **off by default** as a diagnostic ([full analysis](REPORT.md)).
+An optional **GTH-compatible $`q\to 0`$ optical head-and-wing diagnostic** ([`kisdf_rccd/long_wavelength.py`](kisdf_rccd/long_wavelength.py), `--q0` on `eos`/`scan`, default `False`) computes dipole-limit matrix elements via three-axis shifted occupied projector derivatives $`D_{ia}^{\hat e} = -\partial_{\hat e} P_{ia}`$ (including nonlocal GTH pseudopotential terms, matching the full augmented log determinant via Schur complement to `1.12e-16 Ha/cell`). Because replacing the entire coarse-mesh missing cell with the constant $`q\to 0`$ limit over-weights coarse meshes (widening the Si 312-point `3³,4³ → 5³` residual from `−16.39` to `−21.87 meV/atom`, while revealing a `+2.10 meV/atom` optical SOSEX contribution at `5³`), it is kept **off by default** as a diagnostic ([prior optical-limit report](https://github.com/Stardust0831/kisdf-rccd-sosex/blob/6b68308569400257352b3a467a93dadbc585cb1e/REPORT.md)).
 
 ### Single-FFT SOSEX
 
@@ -167,20 +172,72 @@ To read a single amplitude from saved cores, pass the original factors and time 
 | One occupied line, $`L`$ displacements | $`O(L N_k\log N_k)`$, with $`L=N_k`$ for the full sum |
 | [Three truncated lines](kisdf_rccd/sosex_local.py) | $`O(N_k)`$ for partial DFTs at fixed radius, plus $`L^3`$ displacement triples |
 
-#### Tesla V100 CUDA benchmarks (`convolution` + `sosex`, post-fit)
+## Quantum embedding
 
-Passing CuPy `Factors` (`xp=cupy`) keeps FFT moments, projected Riccati solves, and batched SOSEX contractions on the GPU. Same-GPU measurements on a single 16 GiB Tesla V100 (default `s_tol=1e-10`, full shells, primitive Si, PBE/GTH-PBE, 21³ grid, fixed unweighted ISDF fit; [open-shell & optical-limit report](REPORT.md), [batched SOSEX & multi-material report](https://github.com/Stardust0831/kisdf-rccd-sosex/blob/f018c4efc7d72d02cdb87bffee1598bfca308bfe/REPORT.md), [CPU & Tensor Core study](https://github.com/Stardust0831/kisdf-rccd-sosex/blob/421b333/REPORT.md)):
+All three embedding tracks build directly on the shared `Factors.build(..., all_pairs=True, targets=...)` k-ISDF backbone ([full unified V100 report](REPORT.md)).
 
-| Basis | Mesh | $`P`$ | Nodes | CPU (s) | V100 FP64 (s) | Batch vs `421b333` | V100 `FFT32` (s) | `FFT32` batch vs `421b333` | FP64 max Δ (Ha/cell) |
-|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| GTH-DZVP | 3³ | 104 | 2 | 35.397 | 1.452 | 1.08× | 1.275 | 1.04× | 1.39e−17 |
-| GTH-DZVP | 4³ | 104 | 2 | 167.099 | 7.601 | 0.96× | 5.736 | **1.15×** | 5.55e−17 |
-| GTH-DZVP | 4³ | 208 | 2 | — | 54.678 | 1.08× | 39.744 | **1.24×** | 1.11e−16 |
-| GTH-DZVP | 5³ | 48 | 2 | 65.233 | 3.925 | **1.37×** | 3.104 | **1.25×** | 1.39e−17 |
-| GTH-DZVP | 5³ | 104 | 2 | — | **28.400** | **1.74×** | **20.605** | **1.48×** | 0 |
+### WFT-in-dRPA(SOSEX) (`kisdf_rccd/embedding*.py`)
 
-- **Spin-polarized periodic `KUKS` on V100**: On a model triplet O₂ molecular crystal (`7α + 5β`, `2×2×1` mesh, `P=72`, `weighted_fit=True`), 6 Laplace nodes match the dense solution to **`5.27e-10 / 2.50e-8 Ha/cell`** (dRPA / SOSEX) in **0.34 s** (`211 MiB` pool), while a periodic `H₃` (`2α + 1β`) parity check agrees across dense CPU, Galerkin CPU, and Galerkin V100 within **`2e-15 Ha/cell`**.
-- **Why FP16 Tensor Core GEMMs were benchmarked and intentionally omitted**: On the same Tesla V100 (`HMMA.884.F32.F32` confirmed), large dense complex square matrices reach **9.41×** (`56.1 TFLOP/s` at `4096×4096`), yet all five silicon SOSEX workloads slowed down (`0.80×–0.93×` single-slice, `0.67×–0.82×` two-slice) because inner 3D FFTs dominate **49.6%–72.0%** of runtime, SOSEX output width is $`N=N_{\mathrm{occ}}=4`$ (~`2 FLOP/byte`), and high-rank (`3³/320`) low-precision `moments` lose positive projected gaps ([full evidence](https://github.com/Stardust0831/kisdf-rccd-sosex/blob/421b333/REPORT.md)).
+[`embed(...)`](kisdf_rccd/embedding.py) builds spin-resolved Löwdin DMET Schmidt baths (with optional MP2-BNO or dRPA-BNO expansion), projects molecular or all-pair periodic k-ISDF integrals onto each cluster, and computes the double-counting-free subtractive correction
+
+```math
+E_{\mathrm{emb}}^{L}=E_{\mathrm{EXX}}+E_{\mathrm{corr,full}}^{L}
++\sum_F\left(E_{\mathrm{corr},F}^{\mathrm{WFT}}-E_{\mathrm{corr},F}^{L}\right),
+\qquad L\in\{\mathrm{dRPA},\,\mathrm{dRPA+SOSEX}\},
+```
+
+with `WFT` in `{"CCSD", "CCSD(T)", "FCI"}` sharing the exact same active Fock operator and determinant (including inactive/filled spin sectors via transition-density FCI projection and spectator-frozen triples). Full-space exact-limit checks match PySCF molecular and periodic supercell references to **`<= 5.7e-14 Ha`** (subtraction residual `<= 1.22e-15 Ha/cell`).
+
+- **Open-shell O₂ dissociation on PBE orbitals (`def2-SVP`)**: Pure `dRPA + SOSEX` underbinds by `−0.803 eV` vs. same-orbital full `CCSD(T)` (`4.716 eV`); embedding `CCSD(T)` in `dRPA + SOSEX` at MP2-BNO threshold `0.001` recovers **`4.745 eV` (`+0.029 eV` error)**.
+- **Periodic crystals (2³ mesh, GTH-SZV, 96 all-pair points, vs. full `FFTDF KCCSD`)**: Across LiH, Si, BN, and SiC, minimal-bath MAE drops from **291.30 meV/atom** (cluster-only projected `CCSD(T)`) to **39.34 meV/atom** (`in dRPA`), and the first BNO expansion with `dRPA + SOSEX` reaches **7.88 meV/atom** while running **3×–11× faster** than full periodic `KCCSD`. (Larger baths reveal the `−35` to `−47 meV/atom` triples difference against `KCCSD` and `0.3–2.0 meV/atom` finite-rank fit shifts; see [REPORT.md](REPORT.md).)
+
+![Molecular errors against full CCSD(T)](benchmarks/embedding_molecules.png)
+
+![Periodic errors against full FFTDF KCCSD](benchmarks/embedding_periodic.png)
+
+### Constrained RPA (`kisdf_rccd/crpa.py`)
+
+[`LocalSpace.from_mf`](kisdf_rccd/crpa.py) and [`interactions`](kisdf_rccd/crpa.py) evaluate frequency-dependent bare and cRPA-screened local tensors $`W_r^{\mathcal A}(i\omega)`$ in $`O(P^3)`$ per transfer and frequency via Cholesky factorization of $`I + \Pi_r(q, i\omega)`$ without inverting $`V_q`$. Within degenerate Bloch manifolds, `_projector` diagonalizes $`BB^\dagger`$ per degenerate subspace and `interactions` averages forward ($`q`$) and reverse ($`-q`$) polarizations in the same Coulomb root basis before solving the Dyson equation, eliminating gauge drift (`<= 3.5e-18 Ha`) and restoring exact exchange symmetry ($`|W_{0011}-W_{1100}| \le 2.54\times 10^{-30}`$ eV on MgO).
+
+- **Exact limits & FFTDF verification**: Empty and full windows match full dRPA (`0 Ha` diff) and bare $`V`$ (`0 Ha` diff) exactly. Across Si, BN, SiC, and MgO (2³ GTH-DZVP, local p-shell targets), weighted `k-ISDF cRPA` at `P=384` matches an independent full-grid `FFTDF cRPA` reference to **`<= 0.385 meV`** across all 81 four-index tensor entries.
+- **Static screening & honest limitation**: On 4³ meshes, static cRPA reduces on-site $`U(0)`$ by **61.5%–69.2%** (Si `7.22 → 2.22 eV`, BN `14.78 → 5.68 eV`, SiC `12.12 → 4.03 eV`, MgO `17.94 → 6.91 eV`; triplet O₂ `31.21 → 21.20 eV`), recovering $`U_{\mathrm{bare}}`$ smoothly as $`\omega\to\infty`$. However, downfolding static $`W_r(0)`$ into a fixed-Fock molecular active FCI degrades mean singlet–triplet gap MAE across ten H₂/LiH tests from **474 to 623 meV**—highlighting why frequency-dependent self-energies or subtractive WFT-in-dRPA are preferable for predictive molecular energies.
+
+### GPU Periodic DMET (`kisdf_rccd/gpu_dmet.py`)
+
+[`gpu_dmet.kernel`](kisdf_rccd/gpu_dmet.py) executes Löwdin / meta-Löwdin localization, Schmidt bath construction (with primitive-cell tiling validation for charge matching), all-pair k-ISDF fitting, $`L_q^\dagger V_q L_q`$ local ERI contractions (no $`k`$-triple table), and HF environment projection on CuPy, handing only the small impurity Hamiltonians to PySCF (`RHF`/`MP2`/`CCSD`) with `brentq` global chemical-potential matching.
+
+```python
+import cupy as cp
+import numpy as np
+from kisdf_rccd import gpu_dmet
+
+fragments = [np.arange(lo, hi) for lo, hi in mf.cell.aoslice_by_atom()[:, 2:]]
+result = gpu_dmet.kernel(
+    mf,
+    mesh,
+    fragments,
+    24 * mf.cell.nao,
+    cp,
+    solver="CCSD",
+    weighted_fit=True,
+    target=mf.cell.nelectron,
+)
+```
+
+| Cell | Mesh | CPU `FFTDF` (ms) | GPU Fit + Transform (ms) | Integral speedup | Peak host RSS vs. CuPy pool (MiB) | One-shot CCSD Δ incl. fitted HF (meV/atom) |
+|---|---:|---:|---:|---:|---:|---:|
+| Si | 3³ | 1,619 | 180 | 9.03× | 833 vs. 273 | — |
+| Si | 4³ | 4,797 | 293 | 16.41× | 2,158 vs. 383 | — |
+| Si | 5³ | 12,470 | **445** | **28.04×** | 6,812 vs. 532 | +0.333 |
+| BN | 4³ | 6,759 | 333 | 20.32× | 2,164 vs. 383 | — |
+| BN | 5³ | 16,255 | **467** | **34.78×** | 6,815 vs. 532 | +3.235 |
+
+- At 24 points/AO on 2³–3³ meshes, fixed-HF CCSD errors stay within **`0.023 meV/atom`** (including fitted HF: `0.06–0.87 meV/atom`), and all 18 charge-matching solves converge within `4.1e-12` electrons. On an explicit 64-atom Γ-point Si supercell (`P=1024`), GPU fit + transform completes in `2.47 s` (`6.81 GiB` peak pool) vs. `243.5 s` for PySCF `GDF` (`0.84 s` for `FFTDF` on a single fragment).
+- For large local contraction blocks (`32` embedded orbitals, `1,024` pair columns), running the two local GEMMs in **FP32** speeds them up by **1.50×–2.06×** with **`<= 0.0027 meV/atom`** CCSD shift, whereas 1-slice FP16 Tensor Core reaches **4.09×** (`19.57 TFLOP/s`) at `P=1024` but introduces `1.19–3.09 meV/atom` error at smaller `P`.
+
+![Integral and energy convergence for Si, LiH and BN](benchmarks/dmet_convergence.png)
+
+![Contraction time and absolute CCSD shift by precision](benchmarks/dmet_precision.png)
 
 ## Numerical checks and open-shell benchmarks
 
@@ -201,12 +258,27 @@ The double-precision restricted checks use [RHF/def2-SVP molecules](benchmarks/p
 For **open-shell molecules and reactions** ([`benchmarks/open_molecules.csv`](benchmarks/open_molecules.csv), [`benchmarks/open_reactions.csv`](benchmarks/open_reactions.csv), `def2-SVP`, PBE orbitals vs. `UCCSD(T)`):
 
 - **Exact 1-electron cancellation**: `H` and `H₂⁺` cancel `dRPA + SOSEX` to `0` (`<= 1e-14 Ha`), reducing total-energy errors from `−13.03 / −22.05` to `+0.02 / +0.54 mHa` (remaining tiny difference is the PBE vs. HF one-electron orbital).
-- **Reaction energies**: Across H₂O vertical ionization (`12.067 eV`), O₂ → 2 O (`4.718 eV`), and OH → O + H (`4.182 eV`), `EXX + dRPA` on PBE orbitals achieves **MAE = 0.135 eV** (vs. `0.805 eV` for PBE and `0.228 eV` for UMP2), while adding standard SOSEX increases MAE to **0.349 eV** because SOSEX weakens O₂ binding by `−0.595 eV`.
+- **Reaction energies**: Across H₂O vertical ionization (`12.067 eV`), O₂ → 2 O (`4.718 eV`), and OH → O + H (`4.182 eV`), `EXX + dRPA` on PBE orbitals achieves **MAE = 0.135 eV** (vs. `0.805 eV` for PBE and `0.228 eV` for UMP2), while adding standard SOSEX increases MAE to **0.349 eV** because SOSEX weakens O₂ binding by `−0.595 eV` (cured by WFT-in-dRPA+SOSEX above).
 - **Rare-gas solids** ([`benchmarks/rare_gas.csv`](benchmarks/rare_gas.csv), GTH-DZVP): dRPA provides clear van der Waals attraction (`+18.6` to `+57.2 meV/atom`), while compact DZVP basis and finite-size shifts (`93.4 meV/atom` between `2³` and `3³` on Ar) leave Ne at `6.58 meV/atom` (ref. `26`) and Ar unbound (`−29.13` vs. `88`).
 
 ## V100 measurements
 
-GPU measurements used one Tesla V100-SXM2 16 GiB on the [Open-SAI cluster](https://www.open-sai.com/?lang=en-US), with PySCF 2.15.1, NumPy 2.5.5, SciPy 1.18.1 and CuPy 13.6.0. Periodic runs used PBE orbitals, GTH-PBE pseudopotentials and a 21³ real-space grid unless specified otherwise. Timings are single synchronized runs after warm-up (median of 3 builds for `Factors.build` comparisons).
+GPU measurements used one Tesla V100-SXM2 16 GiB on the [Open-SAI cluster](https://www.open-sai.com/?lang=en-US), with PySCF 2.15.1, NumPy 2.x, SciPy 1.13–1.18 and CuPy 13.6.0. Periodic runs used PBE orbitals, GTH-PBE pseudopotentials and a 21³ real-space grid unless specified otherwise. Timings are single synchronized runs after warm-up (median of 3 builds for `Factors.build` comparisons).
+
+#### Tesla V100 CUDA benchmarks (`convolution` + `sosex`, post-fit)
+
+Passing CuPy `Factors` (`xp=cupy`) keeps FFT moments, projected Riccati solves, and batched SOSEX contractions on the GPU. Same-GPU measurements on a single 16 GiB Tesla V100 (default `s_tol=1e-10`, full shells, primitive Si, PBE/GTH-PBE, 21³ grid, fixed unweighted ISDF fit; [quantum embedding report](REPORT.md), [open-shell & optical-limit report](https://github.com/Stardust0831/kisdf-rccd-sosex/blob/6b68308569400257352b3a467a93dadbc585cb1e/REPORT.md), [batched SOSEX & multi-material report](https://github.com/Stardust0831/kisdf-rccd-sosex/blob/f018c4efc7d72d02cdb87bffee1598bfca308bfe/REPORT.md), [CPU & Tensor Core study](https://github.com/Stardust0831/kisdf-rccd-sosex/blob/421b333/REPORT.md)):
+
+| Basis | Mesh | $`P`$ | Nodes | CPU (s) | V100 FP64 (s) | Batch vs `421b333` | V100 `FFT32` (s) | `FFT32` batch vs `421b333` | FP64 max Δ (Ha/cell) |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| GTH-DZVP | 3³ | 104 | 2 | 35.397 | 1.452 | 1.08× | 1.275 | 1.04× | 1.39e−17 |
+| GTH-DZVP | 4³ | 104 | 2 | 167.099 | 7.601 | 0.96× | 5.736 | **1.15×** | 5.55e−17 |
+| GTH-DZVP | 4³ | 208 | 2 | — | 54.678 | 1.08× | 39.744 | **1.24×** | 1.11e−16 |
+| GTH-DZVP | 5³ | 48 | 2 | 65.233 | 3.925 | **1.37×** | 3.104 | **1.25×** | 1.39e−17 |
+| GTH-DZVP | 5³ | 104 | 2 | — | **28.400** | **1.74×** | **20.605** | **1.48×** | 0 |
+
+- **Spin-polarized periodic `KUKS` on V100**: On a model triplet O₂ molecular crystal (`7α + 5β`, `2×2×1` mesh, `P=72`, `weighted_fit=True`), 6 Laplace nodes match the dense solution to **`5.27e-10 / 2.50e-8 Ha/cell`** (dRPA / SOSEX) in **0.34 s** (`211 MiB` pool), while a periodic `H₃` (`2α + 1β`) parity check agrees across dense CPU, Galerkin CPU, and Galerkin V100 within **`2e-15 Ha/cell`**.
+- **Why FP16 Tensor Core GEMMs were benchmarked and intentionally omitted from SOSEX**: On the same Tesla V100 (`HMMA.884.F32.F32` confirmed), large dense complex square matrices reach **9.41×** (`56.1 TFLOP/s` at `4096×4096`), yet all five silicon SOSEX workloads slowed down (`0.80×–0.93×` single-slice, `0.67×–0.82×` two-slice) because inner 3D FFTs dominate **49.6%–72.0%** of runtime, SOSEX output width is $`N=N_{\mathrm{occ}}=4`$ (~`2 FLOP/byte`), and high-rank (`3³/320`) low-precision `moments` lose positive projected gaps ([full evidence](https://github.com/Stardust0831/kisdf-rccd-sosex/blob/421b333/REPORT.md)).
 
 ### Full solver
 
@@ -290,6 +362,7 @@ The mesh argument is the number of points per axis. Ratios multiply the AO count
 
 - The periodic implementation assumes gapped collinear determinants (restricted or spin-unrestricted with constant integer occupation per spin), time reversal for compressed transfer folding, and ordered Gamma-centered PySCF meshes. Metallic and non-collinear systems are not yet covered.
 - On coarse 2³–5³ meshes, a constant $`q\to 0`$ optical limit does not systematically improve finite-size extrapolation; submesh or radial integration inside the missing $`q=0`$ cell remains an open improvement.
+- Static cRPA downfolding into a fixed-Fock active space degrades molecular singlet–triplet gaps; dynamical self-energy / frequency-dependent impurity solvers or subtractive WFT-in-dRPA remain the recommended paths.
 - Can a smaller rational probe space or a different closed-form factorization capture the amplitude directions created by unequal gaps? [The tests](tests/test_rccd.py) include a small rational Krylov example.
 
 Licensed under [Apache-2.0](LICENSE).
